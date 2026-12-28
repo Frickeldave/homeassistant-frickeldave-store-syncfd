@@ -1,7 +1,7 @@
 """Setup der Erweiterung ``frickeldave_store_syncfd``.
 
 Die Erweiterung ist ohne die Basis ``frickeldave_store`` funktionslos. Sie
-prüft die Basis und den Erweiterungspunkt (Contract 1), registriert dort die
+prüft die Basis und den Erweiterungspunkt (Contract 2), registriert dort die
 Features ``publish`` und ``import`` und meldet sich beim Entladen wieder ab.
 Fehlt die Basis oder passt der Vertrag nicht, scheitert das Setup mit einer
 deutschen Meldung als ``ConfigEntryNotReady``.

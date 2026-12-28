@@ -21,7 +21,7 @@ from .const import (
 )
 from .errors import SyncError
 from .importer import ImportOptions, async_import_catalog
-from .publish import PUBLISH_TARGETS, PublishService
+from .publish import PublishService
 from .settings import SyncSettings
 
 PUBLISH_FIELDS: Final[frozenset[str]] = frozenset(
@@ -34,6 +34,9 @@ IMPORT_FIELDS: Final[frozenset[str]] = frozenset(
 MISSING_TOKEN_REASON: Final = (
     "Es ist kein GitHub-Token hinterlegt. Bitte unter Einstellungen → "
     "Frickeldave Store Sync ergänzen."
+)
+MISSING_TARGETS_REASON: Final = (
+    "Bitte Repository und mindestens ein Publish-Ziel in den Einstellungen konfigurieren."
 )
 
 
@@ -69,13 +72,14 @@ def validate_publish_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     _reject_unknown(payload, PUBLISH_FIELDS)
     target = payload.get("target")
-    if target not in PUBLISH_TARGETS:
-        raise _error("validation_error", "target muss 'dev' oder 'prod' sein.")
+    if not isinstance(target, str) or not target.strip():
+        raise _error("validation_error", "target muss ein konfigurierter Branch sein.")
+    target = target.strip()
     message = payload.get("message", "")
     if not isinstance(message, str):
         raise _error("validation_error", "message muss eine Zeichenkette sein.")
     return {
-        "target": str(target),
+        "target": target,
         "dry_run": _flag(payload, "dry_run"),
         "message": message,
         "allow_empty": _flag(payload, "allow_empty"),
@@ -169,7 +173,17 @@ def build_features(
         return result
 
     settings = settings_provider()
-    publish_ready = settings.token_set
+    try:
+        targets = settings.target_list()
+    except ValueError:
+        targets = ()
+    publish_ready = settings.is_configured and settings.token_set
+    if not settings.is_configured:
+        reason = MISSING_TARGETS_REASON
+    elif not settings.token_set:
+        reason = MISSING_TOKEN_REASON
+    else:
+        reason = ""
     return {
         FEATURE_PUBLISH: api.spec(
             name=FEATURE_PUBLISH,
@@ -177,7 +191,8 @@ def build_features(
             required_role=api.role_app_admin,
             provides_panel_routes=True,
             ready=publish_ready,
-            reason="" if publish_ready else MISSING_TOKEN_REASON,
+            reason=reason,
+            panel_data={"targets": [target.as_dict() for target in targets]},
             handler=_handled(api, _publish),
         ),
         FEATURE_IMPORT: api.spec(
@@ -194,6 +209,7 @@ def build_features(
 
 __all__ = [
     "IMPORT_FIELDS",
+    "MISSING_TARGETS_REASON",
     "MISSING_TOKEN_REASON",
     "PUBLISH_FIELDS",
     "build_features",

@@ -1,19 +1,15 @@
-"""Veröffentlichung des Website-Katalogs nach ``dev`` und ``prod``.
+"""Veröffentlichung des Website-Katalogs auf konfigurierte Zielbranches.
 
-Portiert aus ``custom_components.frickeldave_store.publish`` (Basis 0.1.16) in
-die Erweiterung. Der Store wird ausschließlich über die Fassade angefasst:
+Der Store wird ausschließlich über die Fassade angefasst:
 :meth:`~custom_components.frickeldave_store.extension.StoreFacade.async_build_export`
 liefert Katalogbytes und Bildartefakte im Speicher, Produkte kommen aus
 ``async_products``. Es gibt keinen Dateisystemzugriff und keinen Import von
 Interna der Basis.
 
-Mechanismus (unverändert gegenüber der Basis):
-
-* ``dev`` ist der Integrationsbranch. Ein Commit auf ``dev`` löst ``fd-ci`` aus;
-  nach einem grünen Lauf deployt ``fd-deploy-dev``.
-* ``main`` wird ausschließlich von ``fd-deploy-prd`` aktualisiert. Auch die
-  Produktion committet daher zuerst nach ``dev`` und dispatcht danach den
-  Workflow.
+Jedes Publish-Ziel besteht aus einem Branch und einem Anzeigenamen. Bericht,
+Vergleich und Commit verwenden denselben Branch; der Push löst die im
+Website-Repository konfigurierten Actions aus. Home Assistant muss dafür keine
+Workflow-Namen kennen.
 
 Alle schreibenden Aufrufe liegen hinter ``if dry_run`` bzw. hinter dem
 Änderungsvergleich. Ein Dry-Run liest ausschließlich (Branch, Baum, ggf. den
@@ -41,13 +37,12 @@ from urllib.parse import quote, unquote
 
 import aiohttp
 
-from .const import CATALOG_PATH, CATEGORIES, DEFAULT_DEV_WORKFLOW, IMAGES_PATH
+from .const import CATALOG_PATH, CATEGORIES, IMAGES_PATH
 from .errors import SyncError
 from .settings import SyncSettings
 
 _LOGGER = logging.getLogger(__name__)
 
-PUBLISH_TARGETS: Final[tuple[str, ...]] = ("dev", "prod")
 GITHUB_API_URL: Final = "https://api.github.com"
 GITHUB_TIMEOUT: Final = 30
 MAX_MESSAGE_LENGTH: Final = 200
@@ -122,8 +117,6 @@ def _one_line(value: Any, *, limit: int = MAX_ERROR_DETAIL_LENGTH) -> str:
 
 
 #: Pfadmarker für 404-Meldungen (Issue #289).
-_DISPATCH_PATH_MARKER: Final = "/actions/workflows/"
-_DISPATCH_PATH_SUFFIX: Final = "/dispatches"
 _REF_PATH_MARKERS: Final = ("/git/ref/", "/git/refs/")
 
 
@@ -154,18 +147,6 @@ def _branch_from_ref_path(path: str) -> str:
                 break
         return _one_line(remainder)
     return ""
-
-
-def _dispatch_not_found_message(workflow: str, branch: str) -> str:
-    """404 beim Workflow-Dispatch: Workflow, Branch und Token-Recht nennen."""
-
-    name = _safe_label(workflow, "(nicht konfiguriert)")
-    target = _safe_label(branch, "(nicht konfiguriert)")
-    return (
-        f"Der Workflow „{name}“ wurde auf Branch „{target}“ nicht gefunden (HTTP 404). "
-        "Bitte Workflow-Name und Branch prüfen; bei korrekten Werten fehlt dem Token "
-        "meist das Recht „Actions: Read and write“."
-    )
 
 
 def _ref_not_found_message(repository: str, branch: str) -> str:
@@ -565,17 +546,14 @@ class GitHubClientProtocol(Protocol):
         head_sha: str,
         tree_sha: str,
         message: str,
+        branch: str | None = None,
     ) -> str: ...
-
-    async def async_dispatch_workflow(
-        self, workflow: str, *, ref: str, inputs: dict[str, Any]
-    ) -> None: ...
 
     async def async_close(self) -> None: ...
 
 
 class GitHubClient:
-    """Minimaler GitHub-REST-Client (Git Data API + Actions-Dispatch)."""
+    """Minimaler GitHub-REST-Client für die Git Data API."""
 
     def __init__(
         self,
@@ -793,13 +771,9 @@ class GitHubClient:
         raise _error("github_failed", f"GitHub hat die Anfrage abgelehnt (HTTP {status}).")
 
     def _not_found_message(self, path: str) -> str:
-        """404 einordnen: Workflow-Dispatch, Git-Ref oder generisch (Issue #289)."""
+        """404 einordnen: Git-Ref oder generisch."""
 
         normalised = _with_leading_slash(path)
-        if _DISPATCH_PATH_MARKER in normalised and normalised.endswith(_DISPATCH_PATH_SUFFIX):
-            return _dispatch_not_found_message(
-                self._settings.prod_workflow, self._settings.prod_branch
-            )
         if any(marker in normalised for marker in _REF_PATH_MARKERS):
             return _ref_not_found_message(
                 self._settings.repository, _branch_from_ref_path(normalised)
@@ -811,8 +785,8 @@ class GitHubClient:
 
     # ------------------------------------------------------------------ Lesen
     async def async_read_tree(self, branch: str | None = None) -> RemoteTree:
-        # Ohne expliziten Branch bleibt es beim bisherigen Verhalten (dev).
-        branch = quote(branch or self._settings.dev_branch, safe="")
+        # Ohne expliziten Branch wird der erste konfigurierte Zielbranch verwendet.
+        branch = quote(branch or self._settings.default_branch, safe="")
         ref = _as_mapping(
             await self._async_json("GET", self._url(f"git/ref/heads/{branch}")),
             "GitHub hat den Branch-Status nicht im erwarteten Format geliefert. "
@@ -846,7 +820,7 @@ class GitHubClient:
         )
 
     async def async_read_file(self, path: str, branch: str | None = None) -> bytes | None:
-        ref = quote(branch or self._settings.dev_branch, safe="")
+        ref = quote(branch or self._settings.default_branch, safe="")
         return await self._async_bytes(self._url(f"contents/{path}?ref={ref}"))
 
     # ------------------------------------------------------------------ Schreiben
@@ -858,6 +832,7 @@ class GitHubClient:
         head_sha: str,
         tree_sha: str,
         message: str,
+        branch: str | None = None,
     ) -> str:
         tree_entries: list[dict[str, Any]] = []
         for change in changes:
@@ -916,7 +891,7 @@ class GitHubClient:
             "Bitte den Vorgang erneut starten.",
         )
         commit_sha = str(commit.get("sha", ""))
-        branch = quote(self._settings.dev_branch, safe="")
+        branch = quote(branch or self._settings.default_branch, safe="")
         # Der Ref-Update ist der einzige Schritt, der nicht wiederholt werden darf:
         # ein Retry nach einem verlorenen 2xx könnte den Branch erneut verschieben
         # und den soeben erzeugten Commit verwaisen lassen. Retries für Blob, Baum
@@ -928,17 +903,6 @@ class GitHubClient:
             retry=False,
         )
         return commit_sha
-
-    async def async_dispatch_workflow(
-        self, workflow: str, *, ref: str, inputs: dict[str, Any]
-    ) -> None:
-        # GitHub kennt nur ``POST actions/workflows/<workflow>/dispatches``;
-        # ``/run`` existiert nicht und antwortet mit 404 (Issue #289).
-        await self._async_json(
-            "POST",
-            self._url(f"actions/workflows/{quote(workflow, safe='')}/dispatches"),
-            payload={"ref": ref, "inputs": inputs},
-        )
 
     async def async_close(self) -> None:
         if self._session is None or not self._owns_session:
@@ -980,26 +944,21 @@ class PublishService:
         allow_empty: bool = False,
         confirm_removals: bool = False,
     ) -> dict[str, Any]:
-        if target not in PUBLISH_TARGETS:
-            raise _error("validation_error", "target muss 'dev' oder 'prod' sein.")
         settings = self._settings
         if not settings.is_configured:
             raise _error(
                 "publish_not_configured",
                 "Die Veröffentlichung ist nicht konfiguriert. Bitte Repository und "
-                "Workflow in den Einstellungen ergänzen.",
+                "mindestens ein Publish-Ziel in den Einstellungen ergänzen.",
             )
+        target_config = settings.target_for(target)
         settings.require_token()
         commit_message = normalise_message(message) or DEFAULT_COMMIT_MESSAGE
 
-        # Lesen über die Fassade: Produktstand und Exportbündel entstehen im
-        # Speicher der Basis. Hier wird nichts geschrieben.
         bundle = await self._facade.async_build_export(
             catalog_path=CATALOG_PATH, images_path=IMAGES_PATH
         )
         products = await self._facade.async_products()
-        # Archivierte Produkte landen nicht im Katalog: auch ein Store, der nur noch
-        # archivierte Produkte enthält, würde den Website-Katalog leeren.
         empty_catalog = bool(getattr(bundle, "empty_catalog", False))
         if empty_catalog and not dry_run and not allow_empty:
             _LOGGER.warning(
@@ -1021,28 +980,14 @@ class PublishService:
 
         client = self._client(settings)
         try:
-            # Der Bericht beschreibt den Zielzustand: für prod also den Stand von
-            # main, den der Workflow nach dem Merge von dev herstellt. Der Commit
-            # bleibt auf dev, deshalb wird dieser Baum separat gelesen.
-            report_branch = settings.prod_branch if target == "prod" else settings.dev_branch
-            commit_branch = settings.dev_branch
+            report_branch = target_config.branch
+            commit_branch = target_config.branch
             report_tree = await client.async_read_tree(report_branch)
             _require_complete_tree(report_tree)
-            if target == "prod":
-                dev_tree = await client.async_read_tree(commit_branch)
-                _require_complete_tree(dev_tree)
-            else:
-                # Für dev sind Berichts- und Commit-Basis derselbe Baum.
-                dev_tree = report_tree
             changes = diff_artifacts(artifacts, report_tree.blobs)
             counts = _status_counts(changes)
             has_changes = _has_changes(counts)
-            dev_changes = changes if target != "prod" else diff_artifacts(artifacts, dev_tree.blobs)
 
-            # Löschschutz: Absolut- und Anteilsgrenze gelten gemeinsam. Im Dry-Run
-            # bleibt es bei einer Warnung, damit der Plan vollständig sichtbar ist.
-            # Grundlage ist der Berichtsstand (Zielbranch): genau diese Bilder
-            # verschwinden nach der Promotion aus dem Zielbranch.
             removed_images = sum(
                 1
                 for change in changes
@@ -1065,10 +1010,8 @@ class PublishService:
             local_catalog = artifacts[CATALOG_PATH]
             catalog_change = next((item for item in changes if item.kind == KIND_CATALOG), None)
             if catalog_change is None or catalog_change.status == STATUS_UNCHANGED:
-                # Unveränderte Katalogdatei = unveränderte Produkte; kein GitHub-Read.
                 product_counts = unchanged_product_counts(local_catalog)
             else:
-                # Produktzahlen beziehen sich auf den Zielbranch: für prod also main.
                 remote_catalog = await client.async_read_file(CATALOG_PATH, report_branch)
                 product_counts = diff_products(local_catalog, remote_catalog)
             image_counts = diff_images(changes, len(artifacts) - 1)
@@ -1097,50 +1040,27 @@ class PublishService:
             )
 
             if dry_run:
-                # Strukturell garantiert: bis hierher wurde ausschließlich gelesen.
                 return result
 
             commit_sha: str | None = None
-            if any(
-                change.status in (STATUS_ADDED, STATUS_CHANGED, STATUS_REMOVED)
-                for change in dev_changes
-            ):
+            if has_changes:
                 commit_sha = await client.async_commit(
                     artifacts,
-                    dev_changes,
-                    head_sha=dev_tree.head_sha,
-                    tree_sha=dev_tree.tree_sha,
+                    changes,
+                    head_sha=report_tree.head_sha,
+                    tree_sha=report_tree.tree_sha,
                     message=commit_message,
+                    branch=commit_branch,
                 )
                 _LOGGER.info(
                     "Katalog nach %s veröffentlicht (%s Dateien, Commit %s, Benutzer %s)",
                     commit_branch,
-                    len(dev_changes),
+                    len(changes),
                     commit_sha[:7],
                     user_id or "-",
                 )
 
-            if target == "prod":
-                # Ohne Änderung gegenüber main gibt es nichts zu promoten, also auch
-                # keinen Workflow-Lauf und keinen Commit im Ergebnis.
-                if has_changes:
-                    await client.async_dispatch_workflow(
-                        settings.prod_workflow,
-                        ref=settings.prod_branch,
-                        inputs={"dry_run": False},
-                    )
-                    result["deployment"].update(
-                        {
-                            "triggered": True,
-                            "workflow_run": True,
-                            "mode": "workflow_dispatch",
-                        }
-                    )
-                else:
-                    result["deployment"]["triggered"] = False
-                    commit_sha = None
-            else:
-                result["deployment"]["triggered"] = commit_sha is not None
+            result["deployment"]["triggered"] = commit_sha is not None
             result["commit"] = commit_sha
             result["changed"] = commit_sha is not None
             result["summary"] = _summary_with_warning(
@@ -1179,15 +1099,15 @@ class PublishService:
         deployment = {
             "triggered": False,
             "would_trigger": _has_changes(counts),
-            "mode": "workflow_dispatch" if target == "prod" else "push",
-            "workflow": settings.prod_workflow if target == "prod" else DEFAULT_DEV_WORKFLOW,
-            "branch": settings.prod_branch if target == "prod" else settings.dev_branch,
+            "mode": "push",
+            "workflow": "",
+            "branch": commit_branch,
         }
         return {
             "target": target,
             "dry_run": dry_run,
             "repository": settings.repository,
-            "branch": settings.dev_branch,
+            "branch": commit_branch,
             "compare_branch": compare_branch,
             "commit_branch": commit_branch,
             "commit": None,
@@ -1244,49 +1164,28 @@ class PublishService:
             files,
         ]
         if dry_run:
-            if target == "prod":
-                if not has_changes:
-                    parts.append(
-                        f"Vergleichsbasis: {compare_branch}. Dry-Run: Es wird nichts "
-                        f"geschrieben. Keine Änderungen: {settings.prod_workflow} würde "
-                        "nicht ausgelöst."
-                    )
-                    return "; ".join(parts) + "."
+            if has_changes:
                 parts.append(
                     f"Vergleichsbasis: {compare_branch}. Dry-Run: Es wird nichts "
-                    "geschrieben. Beim Veröffentlichen würde zuerst ein Commit auf "
-                    f"{settings.dev_branch} gepusht und danach {settings.prod_workflow} "
-                    f"ausgelöst ({compare_branch} wird nur über diesen Workflow "
-                    "aktualisiert)."
+                    f"geschrieben. Beim Veröffentlichen würde ein Commit auf {compare_branch} "
+                    "gepusht."
                 )
             else:
                 parts.append(
-                    "Dry-Run: Es wird nichts geschrieben. Beim Veröffentlichen würde ein "
-                    f"Commit auf {settings.dev_branch} gepusht und damit fd-ci sowie "
-                    "fd-deploy-dev ausgelöst."
+                    f"Vergleichsbasis: {compare_branch}. Dry-Run: Es wird nichts "
+                    "geschrieben. Keine Änderungen: kein Commit und kein Deployment."
                 )
             return "; ".join(parts) + "."
-        if target == "prod":
-            if not has_changes:
-                return (
-                    "; ".join(parts)
-                    + f". Vergleichsbasis: {compare_branch}. Keine Änderungen: nichts "
-                    "committet, kein Deployment ausgelöst."
-                )
-            prefix = (
-                f"Commit auf {settings.dev_branch} gepusht"
-                if committed
-                else f"Keine Dateiänderungen auf {settings.dev_branch}"
-            )
+        if not has_changes:
             return (
-                "; ".join(parts) + f". Vergleichsbasis: {compare_branch}. {prefix}; danach "
-                f"{settings.prod_workflow} wurde ausgelöst."
+                "; ".join(parts) + f". Vergleichsbasis: {compare_branch}. Keine Änderungen: nichts "
+                "committet, kein Deployment ausgelöst."
             )
         if committed:
             return (
                 "; ".join(parts)
-                + f". Commit auf {settings.dev_branch} gepusht; fd-ci und fd-deploy-dev "
-                "wurden damit ausgelöst."
+                + f". Vergleichsbasis: {compare_branch}. Commit auf {compare_branch} "
+                "gepusht; die im Repository konfigurierten Actions werden ausgelöst."
             )
         return "; ".join(parts) + ". Keine Änderungen: nichts committet, kein Deployment."
 

@@ -1,6 +1,6 @@
 """Config Flow und Options Flow der Erweiterung ``frickeldave_store_syncfd``.
 
-Repository, Branches, Workflow, Token und Importquellen liegen hier – nicht mehr
+Repository, Publish-Ziele, Token und Importquellen liegen hier – nicht mehr
 im Store der Basis. Der Token ist write-only: Das Formular zeigt ihn nie an, ein
 leeres Feld behält den gespeicherten Wert, und weder Antwort noch Protokoll
 enthalten ihn.
@@ -29,30 +29,23 @@ from .const import (
     BASE_DOMAIN,
     DEFAULT_CATALOG_URL,
     DEFAULT_IMAGE_BASE_URL,
-    DEFAULT_PUBLISH_DEV_BRANCH,
-    DEFAULT_PUBLISH_PROD_BRANCH,
-    DEFAULT_PUBLISH_PROD_WORKFLOW,
     DEFAULT_PUBLISH_REPOSITORY,
+    DEFAULT_PUBLISH_TARGETS,
     DOMAIN,
     NAME,
 )
 from .errors import SyncError
 from .importer import validate_import_url
-from .settings import SyncSettings
+from .settings import SyncSettings, format_publish_targets, parse_publish_targets
 
 VERSION = 1
-MINOR_VERSION = 1
+MINOR_VERSION = 2
 
 _REPOSITORY_RE: Final = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_REF_RE: Final = re.compile(r"^[A-Za-z0-9._/-]+$")
-_WORKFLOW_RE: Final = re.compile(r"^[A-Za-z0-9._/-]+\.ya?ml$")
 
-#: Reihenfolge der Optionsfelder (bestimmt die Oberfläche).
 OPTION_FIELDS: Final[tuple[str, ...]] = (
     "repository",
-    "dev_branch",
-    "prod_branch",
-    "prod_workflow",
+    "publish_targets",
     "token",
     "catalog_url",
     "image_base_url",
@@ -60,9 +53,7 @@ OPTION_FIELDS: Final[tuple[str, ...]] = (
 
 DEFAULT_OPTIONS: Final[dict[str, str]] = {
     "repository": DEFAULT_PUBLISH_REPOSITORY,
-    "dev_branch": DEFAULT_PUBLISH_DEV_BRANCH,
-    "prod_branch": DEFAULT_PUBLISH_PROD_BRANCH,
-    "prod_workflow": DEFAULT_PUBLISH_PROD_WORKFLOW,
+    "publish_targets": DEFAULT_PUBLISH_TARGETS,
     "token": "",
     "catalog_url": DEFAULT_CATALOG_URL,
     "image_base_url": DEFAULT_IMAGE_BASE_URL,
@@ -85,6 +76,10 @@ def _schema() -> Any:
             fields[schema_lib.Optional(name)] = TextSelector(
                 TextSelectorConfig(type=TextSelectorType.PASSWORD)
             )
+        elif name == "publish_targets":
+            fields[schema_lib.Optional(name)] = TextSelector(
+                TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)
+            )
         else:
             fields[schema_lib.Optional(name)] = TextSelector()
     return schema_lib.Schema(fields)
@@ -95,9 +90,7 @@ def _suggested(current: SyncSettings) -> dict[str, Any]:
 
     return {
         "repository": current.repository,
-        "dev_branch": current.dev_branch,
-        "prod_branch": current.prod_branch,
-        "prod_workflow": current.prod_workflow,
+        "publish_targets": current.publish_targets,
         "token": "",
         "catalog_url": current.catalog_url,
         "image_base_url": current.image_base_url,
@@ -114,16 +107,12 @@ def validate_options(user_input: Any, current: SyncSettings) -> dict[str, str]:
     if not _REPOSITORY_RE.match(repository):
         errors["repository"] = "invalid_repository"
 
-    branches: dict[str, str] = {}
-    for key in ("dev_branch", "prod_branch"):
-        value = str(values.get(key, "") or "").strip()
-        if not _REF_RE.match(value):
-            errors[key] = "invalid_branch"
-        branches[key] = value
-
-    workflow = str(values.get("prod_workflow", "") or "").strip()
-    if not _WORKFLOW_RE.match(workflow):
-        errors["prod_workflow"] = "invalid_workflow"
+    normalized_targets = ""
+    raw_targets = str(values.get("publish_targets", "") or "").strip()
+    try:
+        normalized_targets = format_publish_targets(parse_publish_targets(raw_targets))
+    except ValueError:
+        errors["publish_targets"] = "invalid_publish_targets"
 
     catalog_url = str(values.get("catalog_url", "") or "").strip()
     try:
@@ -143,10 +132,7 @@ def validate_options(user_input: Any, current: SyncSettings) -> dict[str, str]:
     token_input = str(values.get("token", "") or "").strip()
     return {
         "repository": repository,
-        "dev_branch": branches["dev_branch"],
-        "prod_branch": branches["prod_branch"],
-        "prod_workflow": workflow,
-        # Ein leeres Feld behält den gespeicherten Token.
+        "publish_targets": normalized_targets,
         "token": token_input or current.token,
         "catalog_url": catalog_url,
         "image_base_url": image_base_url,
@@ -180,7 +166,7 @@ class FrickeldaveStoreSyncConfigFlow(ConfigFlow, domain=DOMAIN):  # type: ignore
 
 
 class FrickeldaveStoreSyncOptionsFlow(OptionsFlow):
-    """Repository, Branches, Workflow, Token und Importquellen."""
+    """Repository, Publish-Ziele, Token und Importquellen."""
 
     def __init__(self, config_entry: ConfigEntry | None = None) -> None:
         super().__init__()

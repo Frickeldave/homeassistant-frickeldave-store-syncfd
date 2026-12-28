@@ -1,4 +1,4 @@
-"""Fake des Erweiterungspunkts der Basis (Contract 1) für die Tests.
+"""Fake des Erweiterungspunkts der Basis (Contract 2) für die Tests.
 
 Die echte Basis ist im CI dieser Erweiterung nicht installiert. Dieser Fake
 bildet die öffentliche Form nach, gegen die die Handler laufen: Registrierung,
@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 ROLE_PRODUCT = "product"
 ROLE_FINANCE = "finance"
 ROLE_APP_ADMIN = "app_admin"
@@ -60,6 +60,7 @@ class FeatureSpec:
     provides_panel_routes: bool = False
     ready: bool = True
     reason: str = ""
+    panel_data: Mapping[str, Any] = field(default_factory=dict)
     handler: Any = None
 
 
