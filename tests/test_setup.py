@@ -38,20 +38,22 @@ from custom_components.frickeldave_store_syncfd.const import (
 )
 from custom_components.frickeldave_store_syncfd.errors import SyncError
 from custom_components.frickeldave_store_syncfd.features import MISSING_TOKEN_REASON
-from custom_components.frickeldave_store_syncfd.settings import SyncSettings
+from custom_components.frickeldave_store_syncfd.settings import (
+    SyncSettings,
+    format_publish_targets,
+    parse_publish_targets,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = ROOT / "custom_components" / DOMAIN
 
 VALID_OPTIONS: dict[str, Any] = {
     "repository": "Frickeldave/frickeldave.github.io",
-    "dev_branch": "dev",
-    "prod_branch": "main",
-    "prod_workflow": "fd-deploy-prd.yml",
+    "publish_targets": "dev:Preview\nmain:Produktion",
     "token": "",
     "catalog_url": "https://frickeldave.de/data/handmade.json",
     "image_base_url": (
-        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/dev/"
+        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/main/"
         "src/assets/handmade"
     ),
 }
@@ -99,7 +101,7 @@ def test_manifest_matches_constants() -> None:
 
     assert manifest["domain"] == DOMAIN
     assert manifest["name"] == NAME
-    assert manifest["version"] == VERSION == "0.1.6"
+    assert manifest["version"] == VERSION == "0.2.0"
     assert project["version"] == VERSION
     assert hacs["name"] == NAME
 
@@ -179,7 +181,7 @@ async def test_setup_with_foreign_contract_retries(
     hass: HomeAssistant, fake_extension_point: Any
 ) -> None:
     """Ein zu neuer Vertrag verhindert den Start mit klarer Meldung."""
-    fake_extension_point.CONTRACT_VERSION = 2
+    fake_extension_point.CONTRACT_VERSION = 3
     _install_base(hass)
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
@@ -304,9 +306,9 @@ async def test_options_flow_stores_new_token(hass: HomeAssistant) -> None:
     [
         ("repository", "ohne-slash", "repository"),
         ("repository", "owner/name/extra", "repository"),
-        ("dev_branch", "dev branch", "dev_branch"),
-        ("prod_branch", "", "prod_branch"),
-        ("prod_workflow", "deploy", "prod_workflow"),
+        ("publish_targets", "main", "publish_targets"),
+        ("publish_targets", "main:Produktion\nmain:Kopie", "publish_targets"),
+        ("publish_targets", "main:" + "x" * 41, "publish_targets"),
         ("catalog_url", "http://frickeldave.de/x.json", "catalog_url"),
         ("catalog_url", "https://evil.example/x.json", "catalog_url"),
         ("image_base_url", "https://127.0.0.1/x", "image_base_url"),
@@ -334,11 +336,33 @@ def test_validate_options_accepts_the_defaults() -> None:
     values = validate_options(_options(), defaults)
 
     assert values["repository"] == "Frickeldave/frickeldave.github.io"
-    assert values["dev_branch"] == "dev"
-    assert values["prod_branch"] == "main"
-    assert values["prod_workflow"] == "fd-deploy-prd.yml"
+    assert values["publish_targets"] == VALID_OPTIONS["publish_targets"]
+    assert DEFAULT_OPTIONS["publish_targets"] == "main:Produktion"
     assert values["catalog_url"] == "https://frickeldave.de/data/handmade.json"
     assert values["token"] == ""
+
+
+def test_publish_targets_parse_and_format() -> None:
+    targets = parse_publish_targets(" dev:Preview\n\nmain:Produktion ")
+
+    assert [target.as_dict() for target in targets] == [
+        {"branch": "dev", "label": "Preview", "badge": "Pre"},
+        {"branch": "main", "label": "Produktion", "badge": "Pro"},
+    ]
+    assert format_publish_targets(targets) == "dev:Preview\nmain:Produktion"
+
+
+def test_legacy_settings_do_not_carry_the_dev_target() -> None:
+    settings = SyncSettings.from_mapping(
+        {
+            "dev_branch": "dev",
+            "prod_branch": "main",
+            "prod_workflow": "fd-deploy-prd.yml",
+        }
+    )
+
+    assert settings.publish_targets == "main:Produktion"
+    assert [target.branch for target in settings.target_list()] == ["main"]
 
 
 def test_settings_public_dict_hides_token() -> None:

@@ -6,17 +6,17 @@ from typing import Final
 
 DOMAIN: Final = "frickeldave_store_syncfd"
 NAME: Final = "Frickeldave Store Sync"
-VERSION: Final = "0.1.6"
+VERSION: Final = "0.2.0"
 ISSUE_URL: Final = "https://github.com/Frickeldave/frickeldave.github.io/issues/289"
 REPOSITORY_URL: Final = "https://github.com/Frickeldave/homeassistant-frickeldave-store-syncfd"
 
-#: Basis-Integration: liefert Store, Rechte und Fassade (Contract 1).
+#: Basis-Integration: liefert Store, Rechte und Fassade (Contract 2).
 BASE_DOMAIN: Final = "frickeldave_store"
 BASE_REPOSITORY_URL: Final = "https://github.com/Frickeldave/frickeldave.home.net"
 
 #: Höhe (Version) des Erweiterungspunkts, den diese Erweiterung erwartet.
-MIN_BASE_CONTRACT_VERSION: Final = 1
-CONTRACT_VERSION: Final = 1
+MIN_BASE_CONTRACT_VERSION: Final = 2
+CONTRACT_VERSION: Final = 2
 
 #: Feature-Namen des Erweiterungspunkts, die diese Erweiterung übernimmt.
 FEATURE_PUBLISH: Final = "publish"
@@ -32,18 +32,15 @@ ROLE_APP_ADMIN: Final = "app_admin"
 CATALOG_PATH: Final = "public/data/handmade.json"
 IMAGES_PATH: Final = "src/assets/handmade"
 
-#: Veröffentlichung: ``dev`` ist der einzige Schreibpunkt, ``main`` wird
-#: ausschließlich vom Workflow ``fd-deploy-prd`` aktualisiert.
+#: Veröffentlichung: Ziele werden zeilenweise als ``branch:anzeigename`` konfiguriert.
 DEFAULT_PUBLISH_REPOSITORY: Final = "Frickeldave/frickeldave.github.io"
-DEFAULT_PUBLISH_DEV_BRANCH: Final = "dev"
-DEFAULT_PUBLISH_PROD_BRANCH: Final = "main"
-DEFAULT_PUBLISH_PROD_WORKFLOW: Final = "fd-deploy-prd.yml"
-DEFAULT_DEV_WORKFLOW: Final = "fd-deploy-dev.yml"
+DEFAULT_LEGACY_PUBLISH_BRANCH: Final = "main"
+DEFAULT_PUBLISH_TARGETS: Final = "main:Produktion"
 
 #: Katalogimport: vertrauenswürdige Quellen und SSRF-Allowlist.
 DEFAULT_CATALOG_URL: Final = "https://frickeldave.de/data/handmade.json"
 DEFAULT_IMAGE_BASE_URL: Final = (
-    "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/dev/src/assets/handmade"
+    "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/main/src/assets/handmade"
 )
 IMPORT_ALLOWED_HOSTS: Final[tuple[str, ...]] = ("frickeldave.de", "raw.githubusercontent.com")
 

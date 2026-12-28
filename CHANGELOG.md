@@ -6,6 +6,26 @@ Alle nennenswerten Änderungen dieser Integration. Das Format orientiert sich an
 
 ## [Unreleased]
 
+### Added
+
+- **Frei konfigurierbare Publish-Ziele (0.2.0).** Das mehrzeilige Optionsfeld
+  `publish_targets` verwendet das Format `branch:anzeigename`; Vorgabe ist
+  `main:Produktion`. Syncfd meldet die Ziele über `panel_data.targets` nach Contract 2,
+  sodass die Basis einen Button je konfiguriertem Branch rendert.
+
+### Changed
+
+- **Vergleich und Commit verwenden denselben ausgewählten Branch.** Ein echtes
+  Veröffentlichen pusht direkt auf dieses Ziel; `deployment.mode` ist `push`.
+  Der Erweiterungspunkt wird von Contract 1 auf 2 angehoben, die Integration auf 0.2.0.
+  Bei der Migration wird kein `dev`-Ziel automatisch übernommen.
+
+### Removed
+
+- **Feste dev/prod-Ziele und Workflow-Dispatch.** `dev_branch`, `prod_branch` und
+  `prod_workflow` sind keine Optionsfelder mehr. Syncfd kennt keine Workflow-Namen,
+  ruft keine `dispatches`-Endpunkte auf und benötigt keine Actions-Tokenberechtigung.
+
 ### Fixed
 
 - **Prod-Dispatch ruft jetzt den richtigen GitHub-Endpoint auf (#289).**

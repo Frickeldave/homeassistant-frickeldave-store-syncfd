@@ -1,4 +1,4 @@
-"""Einziger Zugriff auf den Erweiterungspunkt der Basis (Contract 1).
+"""Einziger Zugriff auf den Erweiterungspunkt der Basis (Contract 2).
 
 Die Erweiterung importiert ausschließlich
 ``custom_components.frickeldave_store.extension``. Damit die Handler auch ohne
@@ -21,7 +21,7 @@ from .const import BASE_DOMAIN, MIN_BASE_CONTRACT_VERSION
 
 BASE_MODULE: Final = f"custom_components.{BASE_DOMAIN}.extension"
 
-#: Namen, ohne die keine Registrierung möglich ist (Vertrag 1).
+#: Namen, ohne die keine Registrierung möglich ist (Vertrag 2).
 REQUIRED_NAMES: Final[tuple[str, ...]] = (
     "CONTRACT_VERSION",
     "ROLE_PRODUCT",

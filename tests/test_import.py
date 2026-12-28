@@ -581,7 +581,7 @@ async def test_custom_urls_outside_the_allowlist_are_rejected(url: str) -> None:
         DEFAULT_CATALOG_URL,
         DEFAULT_IMAGE_BASE_URL,
         "https://frickeldave.de/data/handmade.json",
-        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/dev/"
+        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/main/"
         "src/assets/handmade",
     ],
 )
@@ -666,6 +666,6 @@ async def test_direct_import_uses_the_settings_default_urls() -> None:
 def test_catalog_and_image_defaults_are_frickeldave() -> None:
     assert DEFAULT_CATALOG_URL == "https://frickeldave.de/data/handmade.json"
     assert DEFAULT_IMAGE_BASE_URL == (
-        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/dev/"
+        "https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/main/"
         "src/assets/handmade"
     )

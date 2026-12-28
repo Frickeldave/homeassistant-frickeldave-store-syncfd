@@ -1,21 +1,21 @@
 # Frickeldave Store Sync
 
 Diese HACS-Integration ist die frickeldave-spezifische Erweiterung des
-Frickeldave Stores. Sie veröffentlicht den Katalog nach `dev` beziehungsweise
-`prod` und importiert Produkte samt Bildern von der Website. Sie arbeitet
+Frickeldave Stores. Sie veröffentlicht den Katalog auf frei konfigurierte Branches
+und importiert Produkte samt Bildern von der Website. Sie arbeitet
 ausschließlich über den Erweiterungspunkt der Basis-Integration
 `frickeldave_store` und enthält selbst keine Store-Daten, keine Bilder und keine
 Dateipfade der Basis.
 
-## Funktionsumfang (0.1.6)
+## Funktionsumfang (0.2.0)
 
 | Fähigkeit | Rolle | Was sie tut |
 | --- | --- | --- |
-| `publish` | `app_admin` | Baut den Website-Export über die Fassade, vergleicht ihn mit dem Zielbranch und committet die Änderungen auf `dev`. `prod` committet ebenfalls auf `dev` und löst danach den Produktions-Workflow aus. Dry-Run liest nur. |
+| `publish` | `app_admin` | Baut den Website-Export über die Fassade, vergleicht ihn mit dem ausgewählten Branch und committet die Änderungen auf denselben Branch. Der Push löst die im Website-Repository konfigurierten Actions aus. Dry-Run liest nur. |
 | `import` | `product` | Lädt den Website-Katalog und die Produktbilder, prüft Quellen gegen eine feste Allowlist und übergibt einen validierten Batch an die Basis. `overwrite` und Dry-Run wie bisher. Eigene Quellen nur `app_admin`. |
 
 Beide Fähigkeiten registrieren sich beim Erweiterungspunkt der Basis
-(Contract `1`) und werden über
+(Contract `2`) und werden über
 `POST /api/frickeldave_store/features/{feature}` aufgerufen. Die Basis
 authentifiziert, prüft `required_role` und routet; die fachliche Validierung
 liegt hier.
@@ -32,7 +32,7 @@ Bilder, Rechte, Snapshots und die Fassade, gegen die diese Erweiterung arbeitet,
 und muss zuerst installiert und eingerichtet sein:
 
 - Repository: <https://github.com/Frickeldave/homeassistant-frickeldave-store>
-- Benötigter Erweiterungspunkt: Contract `1` (Feld `dependencies` im Manifest)
+- Benötigter Erweiterungspunkt: Contract `2` (Feld `dependencies` im Manifest)
 
 HACS löst keine Abhängigkeiten zwischen Integrationen auf. Ist die Basis nicht
 eingerichtet, bricht der Config Flow ab; ein Start ohne Basis scheitert bereits
@@ -40,8 +40,8 @@ an `dependencies`. Fehlt der Erweiterungspunkt oder spricht die Basis einen
 anderen Vertrag, startet die Erweiterung nicht und meldet den Grund als
 `ConfigEntryNotReady`:
 
-> Die Basis spricht Vertrag 2, diese Erweiterung unterstützt Vertrag 1. Bitte die
-> Erweiterung aktualisieren.
+> Die Basis spricht Vertrag 1, diese Erweiterung benötigt Vertrag 2. Bitte die
+> Basis aktualisieren.
 
 Die Reihenfolge lautet deshalb immer: Basis installieren, Basis einrichten,
 danach diese Erweiterung installieren und einrichten.
@@ -68,12 +68,10 @@ Flow (Zahnrad am Integrationseintrag) und werden dort geprüft:
 | Feld | Vorgabe | Bedeutung |
 | --- | --- | --- |
 | `repository` | `Frickeldave/frickeldave.github.io` | Ziel-Repository (`owner/name`). |
-| `dev_branch` | `dev` | Integrationsbranch. Ein Commit hier löst `fd-ci` und `fd-deploy-dev` aus. |
-| `prod_branch` | `main` | Branch, auf den der Produktions-Workflow befördert. Direkte Commits sind unzulässig. |
-| `prod_workflow` | `fd-deploy-prd.yml` | Workflow, der `dev` nach `main` befördert und die Produktion deployt. |
+| `publish_targets` | `main:Produktion` | Ein Ziel pro Zeile im Format `branch:anzeigename`; Branch-Namen sind eindeutig, Anzeigenamen höchstens 40 Zeichen. |
 | `token` | *(leer)* | Fine-grained Token, write-only. Leer lassen behält den gespeicherten Token. |
 | `catalog_url` | `https://frickeldave.de/data/handmade.json` | Katalogquelle des Imports. |
-| `image_base_url` | `https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/dev/src/assets/handmade` | Bildbasis des Imports. |
+| `image_base_url` | `https://raw.githubusercontent.com/Frickeldave/frickeldave.github.io/main/src/assets/handmade` | Bildbasis des Imports. |
 
 Quellen-URLs müssen `https` auf Port 443 mit einem Host der Allowlist
 (`frickeldave.de`, `raw.githubusercontent.com`) ohne Zugangsdaten sein. Abweichende
@@ -85,44 +83,42 @@ Der Token wird als **Fine-grained personal access token** nur für
 `Frickeldave/frickeldave.github.io` angelegt:
 
 - **Contents: Read and write** – Blobs, Bäume, Commits und der Branch-Ref.
-- **Actions: Read and write** – `workflow_dispatch` für `fd-deploy-prd.yml`.
 
-Mehr Rechte braucht die Erweiterung nicht. Der alte Token aus der Basis wird
+Mehr Rechte braucht die Erweiterung nicht; insbesondere keine Actions-Berechtigung. Der alte Token aus der Basis wird
 **nicht** übernommen: Nach dem Update auf die Erweiterung einen neuen Token
 anlegen, hier eintragen und den alten widerrufen.
 
-## Veröffentlichen: dev und prod
+## Veröffentlichen: konfigurierte Branches
 
-`publish` schreibt ausschließlich auf `dev`. Ein Produktions-Publish committet
-zuerst, was auf `dev` noch fehlt, und stößt danach `fd-deploy-prd.yml` an.
-Dieser Workflow lässt `fd-ci` auf `dev` laufen, befördert `dev` nach `main` und
-deployt die Pages. **Ein Prod-Publish committet also ebenfalls auf `dev`; ein
-separater Dev-Publish ist nicht nötig.** Die Vorschau auf `dev` aktualisiert
-sich durch diesen Push automatisch.
+Das Optionsfeld `publish_targets` enthält ein Ziel pro Zeile:
 
-| Ziel | Vergleichsbasis | Commit auf | Was läuft |
+```text
+main:Produktion
+preview:Preview
+```
+
+Der Branch vor dem Doppelpunkt ist der technische Zielname, der Text danach erscheint
+am Button, im Dialog und im Toast. Vorgabe ist ausschließlich `main:Produktion`. Bei der
+Migration wird `dev_branch` nicht als Publish-Ziel übernommen und `prod_workflow`
+entfällt. Nur ein explizit bisheriger `prod_branch` wird als `<branch>:Produktion`
+übernommen; mit den bisherigen Standardwerten ergibt das `main:Produktion`.
+
+Für jedes Ziel gilt derselbe Ablauf:
+
+1. Die Fassade baut Katalog und Bilder vollständig im Speicher.
+2. Syncfd liest Baum und Katalog genau des ausgewählten Branch.
+3. Der Bericht zeigt die Unterschiede gegenüber diesem Branch.
+4. Bei einem echten Lauf committet Syncfd auf denselben Branch und aktualisiert dessen Ref.
+5. Der Push löst die im Website-Repository konfigurierten Actions aus. Syncfd kennt weder
+   Workflow-Namen noch `workflow_dispatch` und benötigt keine Actions-Tokenberechtigung.
+
+| Einstellung | Vergleichsbasis | Commit auf | Deployment |
 | --- | --- | --- | --- |
-| `dev` | `dev` | `dev` | `fd-ci` und `fd-deploy-dev` |
-| `prod` | `main` | `dev` | `fd-deploy-prd.yml` (CI, Merge, Pages) |
+| `main:Produktion` | `main` | `main` | durch den Push auf `main` |
+| `preview:Preview` | `preview` | `preview` | durch den Push auf `preview`, sofern dort Actions konfiguriert sind |
 
-Die Vergleichsbasis bestimmt, was sich in der Produktion ändern würde: `prod`
-vergleicht gegen `main`, `dev` gegen `dev`. Der Commit landet in beiden Fällen
-auf `dev`; `main` beschreibt nur der Workflow.
-
-Ein Release (Tag und GitHub-Release) entsteht nur, wenn die Website-Version in
-`package.json` höher ist als das letzte stabile Release. Reine Katalog- und
-deploy-neutrale Änderungen werden ohne Release deployt, die Version im Footer
-bleibt gleich.
-
-Deploy-neutral sind etwa `docs/**`, `.squad/**`, `.github/**`, `CHANGELOG` und
-Tooling-Konfigurationen; sie werden zusammen mit dem Katalog befördert.
-**Seitenrelevante** Änderungen – `src/**`, `public/**` außer dem Katalog,
-Build-Konfigurationen, `scripts/build-*` und `scripts/install-*`,
-`package.json` samt Lockfile – brauchen weiterhin einen Versions-Bump. Ohne ihn
-meldet die Promotion „nichts zu promoten" und führt keinen Merge aus.
-
-Gibt es gegenüber dem Zielbranch überhaupt keine Änderung, entstehen weder
-Commit noch Workflow-Lauf – unabhängig vom Ziel.
+Gibt es gegenüber dem ausgewählten Branch keine Änderung, entstehen weder Commit noch
+ein Deployment. Ein Dry-Run führt stets nur Lesezugriffe aus.
 
 ## Feature-Vertrag
 
@@ -134,21 +130,19 @@ kann deshalb unverändert weiterarbeiten.
 Anfrage:
 
 ```json
-{"target": "dev", "dry_run": false, "message": "", "allow_empty": false, "confirm_removals": false}
+{"target": "main", "dry_run": false, "message": "", "allow_empty": false, "confirm_removals": false}
 ```
 
-Antwort (`200`): `target`, `dry_run`, `repository`, `branch`, `commit`,
-`changed`, `counts` (`added`/`changed`/`removed`/`unchanged`/`total`),
-`products`, `images`, `files`, `files_truncated`, `deployment`,
-`removal_guard`, `warning`, `summary`.
+Antwort (`200`): `target`, `dry_run`, `repository`, `branch`, `compare_branch`,
+`commit_branch`, `commit`, `changed`, `counts`
+(`added`/`changed`/`removed`/`unchanged`/`total`), `products`, `images`, `files`,
+`files_truncated`, `deployment`, `removal_guard`, `warning`, `summary`.
 
-`target: dev` vergleicht gegen `dev` und committet dorthin; der Push löst
-`fd-ci` und `fd-deploy-dev` aus. `target: prod` vergleicht gegen `main`,
-committet die dort noch fehlenden Änderungen auf `dev` und löst danach
-`fd-deploy-prd.yml` über
-`POST /repos/{repo}/actions/workflows/{workflow}/dispatches` auf `main` aus.
-Ohne Änderungen entstehen weder Commit noch Workflow-Lauf. Details im Abschnitt
-[Veröffentlichen: dev und prod](#veröffentlichen-dev-und-prod).
+`target` muss exakt einem konfigurierten Branch entsprechen. `compare_branch` und
+`commit_branch` sind daher identisch. `deployment.mode` ist `push`; ein Workflow-Name
+wird nicht zurückgegeben. Ohne Änderungen entstehen weder Commit noch Deployment.
+Details im Abschnitt
+[Veröffentlichen: konfigurierte Branches](#veröffentlichen-konfigurierte-branches).
 
 Der Löschschutz blockiert mehr als 10 entfernte Bilder oder mehr als ein Drittel
 des Bildbestands; ein Dry-Run zeigt den Plan mit Warnung, ein echter Lauf
@@ -181,7 +175,7 @@ Antwortformat bei Fehlern: `{"error": {"code": "...", "message": "..."}}`.
 | --- | --- | --- |
 | `validation_error` | 400 | Ungültige Felder, Werte oder URLs. |
 | `forbidden` | 403 | Rolle fehlt (eigene Importquellen brauchen `app_admin`). |
-| `publish_not_configured` | 400 | Repository oder Workflow fehlt. |
+| `publish_not_configured` | 400 | Repository oder mindestens ein gültiges Publish-Ziel fehlt. |
 | `publish_token_missing` | 400 | Kein GitHub-Token hinterlegt. |
 | `publish_empty_catalog` | 409 | Store ohne Produkte, `allow_empty` fehlt. |
 | `publish_artifacts_unavailable` | 409 | Bild fehlt oder ist nicht lesbar. |

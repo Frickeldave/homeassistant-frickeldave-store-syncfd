@@ -48,46 +48,46 @@ TOKEN = "ghp-test-geheim"
 
 
 class FakeGitHub:
-    """Zeichnet alle Aufrufe auf; Schreibmethoden zählen als Wirkung."""
+    """Zeichnet Aufrufe auf und hält zwei unabhängige Branch-Stände."""
 
     def __init__(
         self,
         *,
         remote: dict[str, str] | None = None,
         files: dict[str, bytes] | None = None,
-        prod_remote: dict[str, str] | None = None,
-        prod_files: dict[str, bytes] | None = None,
-        prod_branch: str = "main",
+        alternate_remote: dict[str, str] | None = None,
+        alternate_files: dict[str, bytes] | None = None,
+        alternate_branch: str = "main",
     ) -> None:
         self.remote = dict(remote or {})
         self.files = dict(files or {})
-        self.prod_branch = prod_branch
-        # Ohne eigene Prod-Sicht entspricht der Zielbranch dem Dev-Stand.
-        self.prod_remote = dict(self.remote if prod_remote is None else prod_remote)
-        self.prod_files = dict(self.files if prod_files is None else prod_files)
+        self.alternate_branch = alternate_branch
+        self.alternate_remote = dict(self.remote if alternate_remote is None else alternate_remote)
+        self.alternate_files = dict(self.files if alternate_files is None else alternate_files)
         self.commits: list[dict[str, Any]] = []
-        self.dispatches: list[dict[str, Any]] = []
         self.reads: list[str] = []
         self.read_branches: list[tuple[str, str | None]] = []
         self.tree_reads: list[str | None] = []
         self.closed = False
 
-    def _is_prod(self, branch: str | None) -> bool:
-        return branch is not None and branch == self.prod_branch
+    def _is_alternate(self, branch: str | None) -> bool:
+        return branch is not None and branch == self.alternate_branch
 
     async def async_read_tree(self, branch: str | None = None) -> RemoteTree:
         self.tree_reads.append(branch)
-        if self._is_prod(branch):
+        if self._is_alternate(branch):
             return RemoteTree(
-                head_sha="main-head", tree_sha="main-tree", blobs=dict(self.prod_remote)
+                head_sha=f"{branch}-head",
+                tree_sha=f"{branch}-tree",
+                blobs=dict(self.alternate_remote),
             )
         return RemoteTree(head_sha="head-sha", tree_sha="base-tree", blobs=dict(self.remote))
 
     async def async_read_file(self, path: str, branch: str | None = None) -> bytes | None:
         self.reads.append(path)
         self.read_branches.append((path, branch))
-        if self._is_prod(branch):
-            return self.prod_files.get(path)
+        if self._is_alternate(branch):
+            return self.alternate_files.get(path)
         return self.files.get(path)
 
     async def async_commit(
@@ -98,7 +98,9 @@ class FakeGitHub:
         head_sha: str,
         tree_sha: str,
         message: str,
+        branch: str | None = None,
     ) -> str:
+        target_branch = branch or "dev"
         self.commits.append(
             {
                 "artifacts": dict(artifacts),
@@ -106,26 +108,36 @@ class FakeGitHub:
                 "head_sha": head_sha,
                 "tree_sha": tree_sha,
                 "message": message,
+                "branch": target_branch,
             }
         )
+        if self._is_alternate(target_branch):
+            remote = self.alternate_remote
+            files = self.alternate_files
+        else:
+            remote = self.remote
+            files = self.files
         for change in changes:
+            if change.status == "unchanged":
+                continue
             if change.status == "removed":
-                self.remote.pop(change.path, None)
+                remote.pop(change.path, None)
+                files.pop(change.path, None)
             else:
-                self.remote[change.path] = blob_sha(artifacts[change.path])
+                remote[change.path] = blob_sha(artifacts[change.path])
+                files[change.path] = artifacts[change.path]
         return f"commit-{len(self.commits)}"
-
-    async def async_dispatch_workflow(
-        self, workflow: str, *, ref: str, inputs: dict[str, Any]
-    ) -> None:
-        self.dispatches.append({"workflow": workflow, "ref": ref, "inputs": inputs})
 
     async def async_close(self) -> None:
         self.closed = True
 
 
 def _settings(**overrides: Any) -> SyncSettings:
-    values: dict[str, Any] = {"token": TOKEN, **overrides}
+    values: dict[str, Any] = {
+        "token": TOKEN,
+        "publish_targets": "dev:Preview\nmain:Produktion",
+        **overrides,
+    }
     return SyncSettings.from_mapping(values)
 
 
@@ -192,7 +204,8 @@ def _remote_matching(artifacts: dict[str, bytes]) -> dict[str, str]:
 async def _setup_entry(hass: HomeAssistant, **options: Any) -> MockConfigEntry:
     mock_integration(hass, MockModule(BASE_DOMAIN), built_in=False)
     hass.config.components.add(BASE_DOMAIN)
-    entry = MockConfigEntry(domain=DOMAIN, data={}, options=dict(options))
+    values = {"publish_targets": "dev:Preview\nmain:Produktion", **options}
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=values)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -213,7 +226,6 @@ async def test_dry_run_reports_changes_without_any_write() -> None:
     assert facade.state_hash() == before, "Dry-Run darf den Store nicht verändern"
     assert facade.batches == []
     assert fake.commits == []
-    assert fake.dispatches == []
     assert result["dry_run"] is True
     assert result["commit"] is None
     assert result["changed"] is False
@@ -319,8 +331,7 @@ async def test_publish_dev_commits_once_and_is_idempotent() -> None:
     assert first["commit"] == "commit-1"
     assert first["deployment"]["triggered"] is True
     assert first["deployment"]["mode"] == "push"
-    assert first["deployment"]["workflow"] == "fd-deploy-dev.yml"
-    assert fake.dispatches == []
+    assert first["deployment"]["workflow"] == ""
     commit = fake.commits[0]
     assert commit["head_sha"] == "head-sha"
     assert commit["tree_sha"] == "base-tree"
@@ -336,86 +347,79 @@ async def test_publish_dev_commits_once_and_is_idempotent() -> None:
     assert "Keine Änderungen" in second["summary"]
 
 
-async def test_publish_prod_commits_to_dev_then_dispatches_deploy_prd() -> None:
+async def test_publish_main_commits_once_and_is_idempotent() -> None:
     facade = _facade()
     fake = FakeGitHub()
     service = _service(facade, fake)
 
-    result = await service.async_publish("prod")
+    first = await service.async_publish("main", message="chore(catalog): test (#289)")
 
-    assert result["target"] == "prod"
-    assert result["branch"] == "dev", "main wird nur über fd-deploy-prd aktualisiert"
-    assert result["deployment"]["triggered"] is True
-    assert result["deployment"]["mode"] == "workflow_dispatch"
-    assert fake.dispatches == [
-        {"workflow": "fd-deploy-prd.yml", "ref": "main", "inputs": {"dry_run": False}}
-    ]
+    assert first["target"] == "main"
+    assert first["branch"] == "main"
+    assert first["compare_branch"] == "main"
+    assert first["commit_branch"] == "main"
+    assert first["changed"] is True
+    assert first["commit"] == "commit-1"
+    assert first["deployment"]["triggered"] is True
+    assert first["deployment"]["mode"] == "push"
+    assert first["deployment"]["workflow"] == ""
+    assert fake.tree_reads == ["main"]
+    commit = fake.commits[0]
+    assert commit["branch"] == "main"
+    assert commit["head_sha"] == "main-head"
+    assert commit["tree_sha"] == "main-tree"
+    assert commit["message"] == "chore(catalog): test (#289)"
+    assert CATALOG_PATH in commit["artifacts"]
+    assert CATALOG_PATH in fake.alternate_remote
+
+    second = await service.async_publish("main")
+    assert second["changed"] is False
+    assert second["commit"] is None
+    assert second["deployment"]["triggered"] is False
+    assert second["deployment"]["would_trigger"] is False
     assert len(fake.commits) == 1
-    assert "fd-deploy-prd.yml wurde ausgelöst" in result["summary"]
-
-    again = await service.async_publish("prod")
-    assert again["changed"] is False
-    assert len(fake.dispatches) == 2, "main ist im Fake weiterhin leer: erneut Dispatch"
+    assert "Keine Änderungen" in second["summary"]
 
 
-async def test_publish_prod_dry_run_compares_against_the_prod_branch() -> None:
-    """Regression #289: prod vergleicht gegen main, committet aber auf dev."""
-
+async def test_publish_main_dry_run_compares_against_main_only() -> None:
     facade = _facade()
     artifacts = await _artifacts(facade)
-    # dev ist aktuell, main kennt die Produkte noch nicht.
-    fake = FakeGitHub(remote=_remote_matching(artifacts), prod_remote={})
+    fake = FakeGitHub(
+        remote=_remote_matching(artifacts),
+        files=artifacts,
+        alternate_remote={},
+        alternate_files={},
+    )
     service = _service(facade, fake)
 
-    result = await service.async_publish("prod", dry_run=True)
+    result = await service.async_publish("main", dry_run=True)
 
     assert fake.commits == []
-    assert fake.dispatches == []
-    assert fake.tree_reads == ["main", "dev"], "dev-Baum genau einmal als Commit-Basis"
+    assert fake.tree_reads == ["main"]
     assert result["compare_branch"] == "main"
-    assert result["commit_branch"] == "dev"
+    assert result["commit_branch"] == "main"
     assert result["counts"]["added"] == len(artifacts)
     assert result["products"]["added"] == 1
     assert result["products"]["unchanged"] == 0
     assert fake.read_branches == [(CATALOG_PATH, "main")]
-    assert "Vergleichsbasis: main" in result["summary"]
     assert result["deployment"]["triggered"] is False
     assert result["deployment"]["would_trigger"] is True
 
 
-async def test_publish_prod_with_current_dev_skips_commit_but_dispatches() -> None:
-    facade = _facade()
-    artifacts = await _artifacts(facade)
-    fake = FakeGitHub(remote=_remote_matching(artifacts), prod_remote={})
-    service = _service(facade, fake)
-
-    result = await service.async_publish("prod")
-
-    assert fake.commits == [], "dev ist bereits aktuell: kein Commit"
-    assert fake.remote == _remote_matching(artifacts), "dev-Ref bleibt unverändert"
-    assert result["commit"] is None
-    assert result["changed"] is False
-    assert result["deployment"]["would_trigger"] is True
-    assert result["deployment"]["triggered"] is True
-    assert len(fake.dispatches) == 1
-    assert fake.dispatches[0]["ref"] == "main"
-    assert result["counts"]["added"] == len(artifacts), "Bericht zeigt das Prod-Delta"
-    assert result["products"]["added"] == 1
-    assert "Keine Dateiänderungen auf dev" in result["summary"]
-    assert "Vergleichsbasis: main" in result["summary"]
-    assert "fd-deploy-prd.yml wurde ausgelöst" in result["summary"]
-
-
-async def test_publish_prod_dry_run_without_changes_reports_no_deployment() -> None:
-    """Regression #289: gleicher Stand wie main ⇒ kein Deployment im Plan."""
-
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_publish_main_without_changes_skips_commit_and_deployment(dry_run: bool) -> None:
     facade = _facade()
     artifacts = await _artifacts(facade)
     matching = _remote_matching(artifacts)
-    fake = FakeGitHub(remote=matching, prod_remote=matching)
+    fake = FakeGitHub(
+        remote=matching,
+        files=artifacts,
+        alternate_remote=matching,
+        alternate_files=artifacts,
+    )
     service = _service(facade, fake)
 
-    result = await service.async_publish("prod", dry_run=True)
+    result = await service.async_publish("main", dry_run=dry_run)
 
     assert result["counts"] == {
         "added": 0,
@@ -424,60 +428,64 @@ async def test_publish_prod_dry_run_without_changes_reports_no_deployment() -> N
         "unchanged": len(artifacts),
         "total": len(artifacts),
     }
+    assert result["products"]["unchanged"] == 1
     assert result["deployment"]["would_trigger"] is False
     assert result["deployment"]["triggered"] is False
     assert fake.commits == []
-    assert fake.dispatches == []
-    assert "würde nicht ausgelöst" in result["summary"]
-    assert "würde zuerst ein Commit" not in result["summary"]
+    expected = (
+        "Keine Änderungen: kein Commit und kein Deployment."
+        if dry_run
+        else "Keine Änderungen: nichts committet, kein Deployment ausgelöst."
+    )
+    assert expected in result["summary"]
 
 
-async def test_publish_prod_without_changes_skips_commit_and_dispatch() -> None:
-    """Regression #289: ohne Änderung kein Commit und kein Workflow-Lauf."""
-
+async def test_publish_main_ignores_a_different_dev_branch() -> None:
     facade = _facade()
     artifacts = await _artifacts(facade)
-    matching = _remote_matching(artifacts)
-    fake = FakeGitHub(remote=matching, prod_remote=matching)
+    fake = FakeGitHub(
+        remote=_remote_matching(artifacts),
+        files=artifacts,
+        alternate_remote={},
+        alternate_files={},
+    )
     service = _service(facade, fake)
 
-    result = await service.async_publish("prod")
-
-    assert fake.commits == []
-    assert fake.dispatches == [], "kein actions/workflows/.../dispatches ohne Änderung"
-    assert result["commit"] is None
-    assert result["changed"] is False
-    assert result["deployment"]["triggered"] is False
-    assert result["deployment"]["would_trigger"] is False
-    assert "Keine Änderungen: nichts committet, kein Deployment ausgelöst." in result["summary"]
-    assert "fd-deploy-prd.yml" not in result["summary"]
-
-
-async def test_publish_prod_commits_on_dev_when_dev_also_lacks_content() -> None:
-    facade = _facade()
-    fake = FakeGitHub(remote={}, prod_remote={})
-    service = _service(facade, fake)
-
-    result = await service.async_publish("prod")
+    result = await service.async_publish("main")
 
     assert len(fake.commits) == 1
     commit = fake.commits[0]
-    assert commit["head_sha"] == "head-sha", "Commit basiert auf dev, nicht auf main"
-    assert commit["tree_sha"] == "base-tree"
+    assert commit["branch"] == "main"
+    assert commit["head_sha"] == "main-head"
+    assert commit["tree_sha"] == "main-tree"
+    assert fake.tree_reads == ["main"]
     assert result["commit"] == "commit-1"
     assert result["changed"] is True
-    assert [dispatch["ref"] for dispatch in fake.dispatches] == ["main"]
     assert result["counts"]["added"] == 3
     assert result["products"]["added"] == 1
-    assert "Commit auf dev gepusht" in result["summary"]
-    assert "Vergleichsbasis: main" in result["summary"]
+    assert "Commit auf main gepusht" in result["summary"]
+
+
+async def test_publish_supports_any_configured_branch() -> None:
+    facade = _facade()
+    fake = FakeGitHub(alternate_remote={}, alternate_files={}, alternate_branch="staging")
+    service = _service(facade, fake, publish_targets="staging:Staging")
+
+    result = await service.async_publish("staging")
+
+    assert result["target"] == "staging"
+    assert result["branch"] == "staging"
+    assert fake.tree_reads == ["staging"]
+    assert fake.commits[0]["branch"] == "staging"
+    assert fake.commits[0]["head_sha"] == "staging-head"
+    assert fake.commits[0]["tree_sha"] == "staging-tree"
 
 
 async def test_publish_dev_still_compares_against_dev_only() -> None:
     facade = _facade()
     artifacts = await _artifacts(facade)
-    # Prod weicht ab: ein dev-Lauf darf main trotzdem nicht lesen.
-    fake = FakeGitHub(remote=_remote_matching(artifacts), prod_remote={})
+    # Main weicht ab: ein dev-Lauf darf main trotzdem nicht lesen.
+    fake = FakeGitHub(remote=_remote_matching(artifacts), alternate_remote={})
     service = _service(facade, fake)
 
     result = await service.async_publish("dev", dry_run=True)
@@ -487,7 +495,7 @@ async def test_publish_dev_still_compares_against_dev_only() -> None:
     assert result["commit_branch"] == "dev"
     assert result["counts"]["added"] == 0
     assert result["products"]["unchanged"] == 1
-    assert "Vergleichsbasis" not in result["summary"]
+    assert "Vergleichsbasis: dev" in result["summary"]
 
 
 async def test_publish_reports_removed_images() -> None:
@@ -951,47 +959,6 @@ async def test_github_errors_map_to_german_codes(
     assert fragment in err.value.message
 
 
-async def test_dispatch_uses_the_dispatches_endpoint_for_prod() -> None:
-    """Regression #289: ``/run`` existiert nicht; GitHub erwartet ``/dispatches``."""
-
-    client, session = _client([FakeHTTPResponse(204, None)])
-
-    await client.async_dispatch_workflow("fd-deploy-prd.yml", ref="main", inputs={"dry_run": False})
-
-    base = "https://api.github.com/repos/Frickeldave/frickeldave.github.io"
-    assert len(session.calls) == 1, "genau ein Dispatch, kein zusätzlicher Request"
-    call = session.calls[0]
-    assert call["method"] == "POST"
-    assert call["url"] == f"{base}/actions/workflows/fd-deploy-prd.yml/dispatches"
-    assert call["json"] == {"ref": "main", "inputs": {"dry_run": False}}
-    assert "/run" not in call["url"]
-
-
-async def test_dispatch_404_names_workflow_branch_and_actions_permission() -> None:
-    session = FakeHTTPSession([FakeHTTPResponse(404, {"message": "Not Found"})])
-    client = GitHubClient(
-        _settings(prod_workflow="release-prd.yml", prod_branch="production"),
-        session=session,  # type: ignore[arg-type]
-        retry_delays=(0.0,),
-    )
-
-    with pytest.raises(SyncError) as err:
-        await client.async_dispatch_workflow(
-            "release-prd.yml", ref="production", inputs={"dry_run": False}
-        )
-
-    assert err.value.code == "github_not_found"
-    message = err.value.message
-    assert "release-prd.yml" in message
-    assert "production" in message
-    assert "Actions: Read and write" in message
-    assert "Workflow-Name und Branch prüfen" in message
-    assert "fd-deploy-prd.yml" not in message
-    assert TOKEN not in message
-    # Der aufgerufene Pfad ist der Dispatch-Endpoint, nicht das alte ``/run``.
-    assert session.calls[0]["url"].endswith("/actions/workflows/release-prd.yml/dispatches")
-
-
 async def test_ref_404_names_repository_and_branch_from_path() -> None:
     client, _ = _client([FakeHTTPResponse(404, {"message": "Not Found"})])
 
@@ -1222,6 +1189,17 @@ def _features(fake: FakeGitHub) -> dict[str, Any]:
     return build_features(_api(), _settings, client_factory=lambda _settings: fake)
 
 
+def test_publish_feature_exposes_the_configured_targets() -> None:
+    feature = _features(FakeGitHub())["publish"]
+
+    assert feature.panel_data == {
+        "targets": [
+            {"branch": "dev", "label": "Preview", "badge": "Pre"},
+            {"branch": "main", "label": "Produktion", "badge": "Pro"},
+        ]
+    }
+
+
 async def _invoke(fake: FakeGitHub, payload: dict[str, Any], facade: FakeFacade) -> Any:
     feature = _features(fake)["publish"]
     return await feature.handler(
@@ -1265,7 +1243,9 @@ async def test_publish_handler_without_token_raises_extension_error() -> None:
 
     api = _api()
     feature = build_features(
-        api, lambda: SyncSettings.from_mapping({}), client_factory=lambda _s: FakeGitHub()
+        api,
+        lambda: SyncSettings.from_mapping({"publish_targets": "dev:Preview"}),
+        client_factory=lambda _s: FakeGitHub(),
     )["publish"]
 
     with pytest.raises(fake_base.ExtensionError) as err:
@@ -1297,8 +1277,8 @@ def test_settings_use_the_frickeldave_defaults() -> None:
     settings = SyncSettings()
 
     assert settings.repository == "Frickeldave/frickeldave.github.io"
-    assert settings.dev_branch == "dev"
-    assert settings.prod_branch == "main"
-    assert settings.prod_workflow == "fd-deploy-prd.yml"
+    assert settings.default_branch == "main"
+    assert [target.branch for target in settings.target_list()] == ["main"]
+    assert settings.target_for("main").label == "Produktion"
     assert settings.catalog_url == "https://frickeldave.de/data/handmade.json"
-    assert VERSION == "0.1.6"
+    assert VERSION == "0.2.0"
