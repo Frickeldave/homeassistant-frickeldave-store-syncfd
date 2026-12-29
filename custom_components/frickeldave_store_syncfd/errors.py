@@ -27,6 +27,7 @@ STATUS_BY_CODE: Final[dict[str, int]] = {
     "publish_empty_catalog": 409,
     "publish_artifacts_unavailable": 409,
     "publish_removals_blocked": 409,
+    "publish_timeout": 504,
     "github_unauthorized": 502,
     "github_not_found": 404,
     "github_conflict": 409,

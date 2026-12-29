@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -27,6 +29,8 @@ from custom_components.frickeldave_store_syncfd.const import (
 )
 from custom_components.frickeldave_store_syncfd.errors import SyncError
 from custom_components.frickeldave_store_syncfd.publish import (
+    BLOB_UPLOAD_CONCURRENCY,
+    PUBLISH_TIMEOUT,
     RETRY_ATTEMPTS,
     RETRY_STATUSES,
     FileChange,
@@ -1131,6 +1135,270 @@ async def test_5xx_without_message_reports_status_only() -> None:
     assert "(HTTP 504)" in err.value.message
 
 
+# --------------------------------------------------------- Parallelität (Issue #289)
+
+
+class _UploadTracker:
+    """Zählt gleichzeitige Blob-Requests und ihre Ausgänge."""
+
+    def __init__(self) -> None:
+        self.active = 0
+        self.max_active = 0
+        self.started: list[str] = []
+        self.completed: list[str] = []
+        self.cancelled: list[str] = []
+
+
+class _DelayedBlobResponse(FakeHTTPResponse):
+    """Blob-Antwort mit Verzögerung; meldet sich beim Tracker an und ab."""
+
+    def __init__(self, sha: str, delay: float, tracker: _UploadTracker, label: str) -> None:
+        super().__init__(201, {"sha": sha})
+        self._delay = delay
+        self._tracker = tracker
+        self._label = label
+
+    async def __aenter__(self) -> _DelayedBlobResponse:
+        tracker = self._tracker
+        tracker.active += 1
+        tracker.max_active = max(tracker.max_active, tracker.active)
+        tracker.started.append(self._label)
+        try:
+            await asyncio.sleep(self._delay)
+        except BaseException:
+            tracker.active -= 1
+            tracker.cancelled.append(self._label)
+            raise
+        return self
+
+    async def __aexit__(self, *args: object) -> bool:
+        self._tracker.active -= 1
+        self._tracker.completed.append(self._label)
+        return False
+
+
+class _RoutingSession:
+    """Fake-Session, die Antworten anhand der URL erzeugt (reihenfolgeunabhängig)."""
+
+    def __init__(self, handler: Callable[[str, str, dict[str, Any]], FakeHTTPResponse]) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> FakeHTTPResponse:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return self._handler(method, url, kwargs)
+
+    def get(self, url: str, **kwargs: Any) -> FakeHTTPResponse:
+        return self.request("GET", url, **kwargs)
+
+    async def close(self) -> None:
+        return None
+
+
+def _blob_artifacts(count: int) -> dict[str, bytes]:
+    return {
+        f"{IMAGES_PATH}/LA/LA{i:04d}/LA{i:04d}-01.jpg": f"bild-{i}".encode()
+        for i in range(1, count + 1)
+    }
+
+
+def _blob_test_client(
+    artifacts: dict[str, bytes],
+    *,
+    delays: dict[str, float] | None = None,
+    failing: str | None = None,
+    tracker: _UploadTracker | None = None,
+) -> tuple[GitHubClient, _RoutingSession]:
+    """Client mit routierender Session: Blobs verzögert, Tree/Commit/Ref sofort."""
+
+    by_content = {base64.b64encode(data).decode("ascii"): path for path, data in artifacts.items()}
+    tracker = tracker or _UploadTracker()
+    delays = delays or {}
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> FakeHTTPResponse:
+        if url.endswith("/git/blobs"):
+            path = by_content[kwargs["json"]["content"]]
+            if path == failing:
+                # HTTP 400 ist nicht vorübergehend: kein Retry, sofortiger Fehler.
+                return FakeHTTPResponse(400, {"message": "kaputt"})
+            return _DelayedBlobResponse(f"sha-{path}", delays.get(path, 0.05), tracker, path)
+        if url.endswith("/git/trees"):
+            return FakeHTTPResponse(201, {"sha": "tree-new"})
+        if url.endswith("/git/commits"):
+            return FakeHTTPResponse(201, {"sha": "commit-new"})
+        return FakeHTTPResponse(200, {"ref": "refs/heads/dev"})
+
+    session = _RoutingSession(handler)
+    client = GitHubClient(
+        _settings(),
+        session=session,  # type: ignore[arg-type]
+        retry_delays=(0.0, 0.0),
+    )
+    return client, session
+
+
+async def test_blob_uploads_run_in_parallel_with_at_most_four_concurrent() -> None:
+    artifacts = _blob_artifacts(10)
+    tracker = _UploadTracker()
+    client, session = _blob_test_client(artifacts, tracker=tracker)
+    changes = [FileChange(path, "added", "image") for path in artifacts]
+
+    commit = await client.async_commit(
+        artifacts, changes, head_sha="head", tree_sha="base", message="test"
+    )
+
+    assert commit == "commit-new"
+    assert sorted(tracker.completed) == sorted(artifacts)
+    assert 1 < tracker.max_active <= BLOB_UPLOAD_CONCURRENCY
+    blobs = [call for call in session.calls if call["url"].endswith("/git/blobs")]
+    assert len(blobs) == 10
+
+
+async def test_tree_order_matches_changes_despite_different_response_times() -> None:
+    artifacts = _blob_artifacts(6)
+    paths = list(artifacts)
+    # Die erste Datei antwortet am langsamsten: Die Abschlussreihenfolge der
+    # Uploads weicht dadurch von der changes-Reihenfolge ab.
+    delays = {path: 0.30 - 0.05 * index for index, path in enumerate(paths)}
+    tracker = _UploadTracker()
+    client, session = _blob_test_client(artifacts, delays=delays, tracker=tracker)
+    removed = f"{IMAGES_PATH}/LA/LA9999/LA9999-01.jpg"
+    unchanged = f"{IMAGES_PATH}/LA/LA8888/LA8888-01.jpg"
+    changes: list[FileChange] = []
+    for index, path in enumerate(paths):
+        changes.append(FileChange(path, "added", "image"))
+        if index == 1:
+            changes.append(FileChange(removed, "removed", "image"))
+        if index == 2:
+            changes.append(FileChange(unchanged, "unchanged", "image"))
+
+    await client.async_commit(artifacts, changes, head_sha="head", tree_sha="base", message="test")
+
+    assert tracker.completed[0] != paths[0], "Testvoraussetzung: abweichende Antwortzeiten"
+    tree_call = next(call for call in session.calls if call["url"].endswith("/git/trees"))
+    entries = tree_call["json"]["tree"]
+    expected_order = [change.path for change in changes if change.status != "unchanged"]
+    assert [entry["path"] for entry in entries] == expected_order
+    by_path = {entry["path"]: entry for entry in entries}
+    assert by_path[removed]["sha"] is None, "Entfernungen bleiben sha=None"
+    assert unchanged not in by_path, "Unverändertes erscheint nicht im Tree"
+    for path in paths:
+        assert by_path[path]["sha"] == f"sha-{path}", "SHA muss zum eigenen Pfad gehören"
+
+
+async def test_blob_upload_error_cancels_all_running_tasks() -> None:
+    artifacts = _blob_artifacts(6)
+    paths = list(artifacts)
+    failing = paths[0]
+    tracker = _UploadTracker()
+    client, session = _blob_test_client(
+        artifacts,
+        delays={path: 5.0 for path in paths if path != failing},
+        failing=failing,
+        tracker=tracker,
+    )
+    changes = [FileChange(path, "added", "image") for path in paths]
+
+    with pytest.raises(SyncError) as err:
+        await client.async_commit(
+            artifacts, changes, head_sha="head", tree_sha="base", message="test"
+        )
+
+    assert err.value.code == "github_failed"
+    assert "HTTP 400" in err.value.message
+    assert tracker.active == 0, "kein Upload darf im Hintergrund weiterlaufen"
+    assert tracker.cancelled, "laufende Uploads müssen abgebrochen und abgewartet werden"
+    assert not any(call["url"].endswith("/git/trees") for call in session.calls)
+
+
+async def test_commit_logs_stages_without_token(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    artifacts = _blob_artifacts(3)
+    client, _session = _blob_test_client(artifacts)
+    changes = [FileChange(path, "added", "image") for path in artifacts]
+
+    await client.async_commit(artifacts, changes, head_sha="head", tree_sha="base", message="test")
+
+    assert TOKEN not in caplog.text
+    assert "Commit auf dev begonnen: 3 Blob-Uploads" in caplog.text
+    assert "Blob-Upload gestartet:" in caplog.text
+    assert "Blob-Upload beendet:" in caplog.text
+    assert "Commit auf dev abgeschlossen" in caplog.text
+
+
+# --------------------------------------------------------------------------- Timeout (Issue #289)
+
+
+async def test_publish_timeout_raises_structured_error_and_closes_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("custom_components.frickeldave_store_syncfd.publish.PUBLISH_TIMEOUT", 0.05)
+
+    class _SlowGitHub(FakeGitHub):
+        async def async_read_tree(self, branch: str | None = None) -> RemoteTree:
+            await asyncio.sleep(5.0)
+            return await super().async_read_tree(branch)
+
+    facade = _facade()
+    fake = _SlowGitHub()
+    service = _service(facade, fake)
+
+    with pytest.raises(SyncError) as err:
+        await service.async_publish("dev")
+
+    assert err.value.code == "publish_timeout"
+    assert err.value.status == 504
+    message = err.value.message
+    assert "abgebrochen" in message
+    assert "kann bereits erfolgt sein" in message, "Meldung darf nichts beschönigen"
+    assert "Home-Assistant-Log" in message
+    assert "dev" in message, "Der betroffene Branch muss genannt werden"
+    assert fake.closed is True, "async_close muss trotz Timeout zuverlässig laufen"
+    assert fake.commits == []
+
+
+async def test_dry_run_timeout_does_not_claim_a_possible_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("custom_components.frickeldave_store_syncfd.publish.PUBLISH_TIMEOUT", 0.05)
+
+    class _SlowGitHub(FakeGitHub):
+        async def async_read_tree(self, branch: str | None = None) -> RemoteTree:
+            await asyncio.sleep(5.0)
+            return await super().async_read_tree(branch)
+
+    fake = _SlowGitHub()
+    service = _service(_facade(), fake)
+
+    with pytest.raises(SyncError) as err:
+        await service.async_publish("dev", dry_run=True)
+
+    assert err.value.code == "publish_timeout"
+    assert err.value.status == 504
+    assert "Es wurden keine Daten geschrieben" in err.value.message
+    assert "Commit" not in err.value.message
+    assert fake.closed is True
+    assert fake.commits == []
+
+
+def test_publish_timeout_default_is_nine_minutes_with_status_504() -> None:
+    assert PUBLISH_TIMEOUT == 540
+    assert SyncError("x", code="publish_timeout").status == 504
+
+
+async def test_publish_logs_stages_without_token(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    facade = _facade()
+    service = _service(facade, FakeGitHub())
+
+    await service.async_publish("dev")
+
+    assert TOKEN not in caplog.text
+    assert "Veröffentlichung gestartet: Ziel dev" in caplog.text
+    assert "Export bereit:" in caplog.text
+    assert "Vergleich mit dev:" in caplog.text
+
+
 # --------------------------------------------------------------------------- Feature
 
 
@@ -1281,4 +1549,4 @@ def test_settings_use_the_frickeldave_defaults() -> None:
     assert [target.branch for target in settings.target_list()] == ["main"]
     assert settings.target_for("main").label == "Produktion"
     assert settings.catalog_url == "https://frickeldave.de/data/handmade.json"
-    assert VERSION == "0.2.0"
+    assert VERSION == "0.2.1"
