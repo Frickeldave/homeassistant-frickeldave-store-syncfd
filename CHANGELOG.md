@@ -28,6 +28,20 @@ Alle nennenswerten Änderungen dieser Integration. Das Format orientiert sich an
 
 ### Fixed
 
+- **GitHub-Rate-Limits werden erkannt und die Upload-Drosselung verschärft (0.2.2).**
+  Ein echtes Publish mit 207 Uploads lief in 0.2.1 in ein sekundäres
+  Rate-Limit (HTTP 403), das fälschlich als „Token abgelehnt“ erschien. Neu:
+  HTTP 429 sowie 403 mit Rate-Limit-Hinweis (Text oder
+  `X-RateLimit-Remaining: 0`) melden `github_rate_limited` (HTTP 429) mit
+  ehrlicher Meldung (vorübergehendes Limit, kein Rechteproblem; nach
+  ausgeschöpften Versuchen Wartezeit sowie Prüfung von HA-Log und
+  GitHub-Branch). Ein gemeinsames Rate-Limit-Gate pro Client sperrt bei
+  einem Limit alle Request-Versuche (JSON und Bytes, auch parallele
+  Blob-Uploads), bis die Server-Wartezeit (`Retry-After`/
+  `X-RateLimit-Reset`, vollständig und ohne Kappung, sonst konservativer
+  Fallback) abgelaufen ist – innerhalb des 540-s-Gesamt-Timeouts, ohne
+  Endlosschleife. Die Blob-Uploads sind auf maximal 2 parallele
+  Requests mit globalem Mindest-Startintervall von 0,75 s gedrosselt.
 - **Veröffentlichung großer Kataloge bricht nicht mehr am Timeout ab (#289).**
   Die Blob-Uploads eines Commits laufen jetzt mit höchstens vier parallelen
   Requests; die Reihenfolge der Tree-Einträge bleibt exakt die changes-Reihenfolge,
