@@ -19,6 +19,13 @@ Vorübergehende GitHub-Fehler (Timeouts, ``aiohttp.ClientError`` sowie HTTP
 500/502/503/504) werden bis zu :data:`RETRY_ATTEMPTS` Mal versucht. Ausgenommen
 ist allein das abschließende ``PATCH git/refs/heads/<branch>``: ein Retry könnte
 den Branch nach einem verlorenen Erfolg erneut verschieben.
+
+Die Blob-Uploads eines Commits laufen mit höchstens
+:data:`BLOB_UPLOAD_CONCURRENCY` parallelen Requests; die Reihenfolge der
+Tree-Einträge bleibt dabei exakt die changes-Reihenfolge. Ein serverseitiger
+Gesamt-Timeout von :data:`PUBLISH_TIMEOUT` Sekunden bricht die Veröffentlichung
+mit dem Fehlercode ``publish_timeout`` ab – zu diesem Zeitpunkt kann ein Commit
+bereits erfolgt sein, die Meldung sagt das ehrlich.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +61,17 @@ MAX_ERROR_DETAIL_LENGTH: Final = 200
 RETRY_ATTEMPTS: Final = 3
 RETRY_BACKOFF: Final[tuple[float, ...]] = (0.5, 1.5)
 RETRY_STATUSES: Final[tuple[int, ...]] = (500, 502, 503, 504)
+
+#: Maximale Zahl gleichzeitig laufender Blob-Uploads während eines Commits.
+#: Vier parallele Requests reduzieren die sequenzielle Upload-Zeit, ohne
+#: GitHub mit unbegrenzter Parallelität zu überlasten.
+BLOB_UPLOAD_CONCURRENCY: Final = 4
+#: Ab dieser Payload-Größe wird die CPU-lastige Base64-Erzeugung über
+#: :func:`asyncio.to_thread` aus der Event-Loop verlagert.
+BLOB_TO_THREAD_MIN_BYTES: Final = 256 * 1024
+#: Serverseitiger Gesamt-Timeout für :meth:`PublishService.async_publish`
+#: (9 Minuten; das Panel wartet mit 600000 ms etwas länger).
+PUBLISH_TIMEOUT: Final = 540
 
 _T = TypeVar("_T")
 #: Obergrenze für die Dateiliste in der Antwort (Zählungen bleiben vollständig).
@@ -297,6 +316,25 @@ def blob_sha(data: bytes) -> str:
 
     header = f"blob {len(data)}\0".encode()
     return hashlib.sha1(header + data).hexdigest()  # noqa: S324 - Git verlangt SHA-1
+
+
+async def _blob_payload(data: bytes) -> dict[str, Any]:
+    """Base64-Payload für ``POST git/blobs``.
+
+    Große Bildpayloads werden über :func:`asyncio.to_thread` kodiert, damit die
+    CPU-lastige Base64-Erzeugung die Event-Loop nicht blockiert. Kleine
+    Payloads bleiben synchron, damit das Request-Verhalten unverändert ist.
+    """
+
+    def _encode() -> dict[str, Any]:
+        return {
+            "content": base64.b64encode(data).decode("ascii"),
+            "encoding": "base64",
+        }
+
+    if len(data) >= BLOB_TO_THREAD_MIN_BYTES:
+        return await asyncio.to_thread(_encode)
+    return _encode()
 
 
 # --------------------------------------------------------------------------- Bilder
@@ -824,6 +862,54 @@ class GitHubClient:
         return await self._async_bytes(self._url(f"contents/{path}?ref={ref}"))
 
     # ------------------------------------------------------------------ Schreiben
+    async def _async_upload_blobs(
+        self, uploads: Sequence[tuple[dict[str, Any], FileChange, bytes]]
+    ) -> None:
+        """Lädt die Blobs mit begrenzter Parallelität hoch.
+
+        Jeder Upload trägt seinen SHA in den vorbereiteten Tree-Eintrag ein;
+        die Reihenfolge der ``tree_entries`` bleibt dadurch exakt die
+        changes-Reihenfolge, unabhängig von der Antwortreihenfolge. Bei einem
+        Fehler (oder Abbruch) werden alle Upload-Tasks abgebrochen und
+        abgewartet, damit nichts im Hintergrund weiterläuft. Die Retry-Regeln
+        pro Request bleiben über :meth:`_async_json` erhalten.
+        """
+
+        semaphore = asyncio.Semaphore(BLOB_UPLOAD_CONCURRENCY)
+
+        async def _upload(entry: dict[str, Any], change: FileChange, data: bytes) -> None:
+            async with semaphore:
+                path = change.path
+                started = time.monotonic()
+                _LOGGER.debug("Blob-Upload gestartet: %s (%s Bytes)", path, len(data))
+                try:
+                    blob = _as_mapping(
+                        await self._async_json(
+                            "POST",
+                            self._url("git/blobs"),
+                            payload=await _blob_payload(data),
+                        ),
+                        "GitHub hat den Blob nicht im erwarteten Format geliefert. "
+                        "Bitte den Vorgang erneut starten.",
+                    )
+                    entry["sha"] = str(blob.get("sha", ""))
+                finally:
+                    _LOGGER.debug(
+                        "Blob-Upload beendet: %s (%.1f s)", path, time.monotonic() - started
+                    )
+
+        tasks = [
+            asyncio.create_task(_upload(entry, change, data)) for entry, change, data in uploads
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # Kein Upload darf nach einem Fehler im Hintergrund weiterlaufen.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     async def async_commit(
         self,
         artifacts: Mapping[str, bytes],
@@ -834,7 +920,13 @@ class GitHubClient:
         message: str,
         branch: str | None = None,
     ) -> str:
+        target_branch = branch or self._settings.default_branch
+        started = time.monotonic()
+        # Tree-Einträge in exakter changes-Reihenfolge: Entfernungen stehen
+        # sofort fest, Uploads tragen ihren SHA in den vorbereiteten Eintrag
+        # ein, Unverändertes erscheint wie bisher gar nicht im Tree.
         tree_entries: list[dict[str, Any]] = []
+        uploads: list[tuple[dict[str, Any], FileChange, bytes]] = []
         for change in changes:
             if change.status == STATUS_REMOVED:
                 tree_entries.append(
@@ -850,26 +942,26 @@ class GitHubClient:
                     f"Die Datei „{change.path}“ fehlt im Veröffentlichungssatz. "
                     "Bitte den Vorgang erneut starten.",
                 )
-            blob = _as_mapping(
-                await self._async_json(
-                    "POST",
-                    self._url("git/blobs"),
-                    payload={
-                        "content": base64.b64encode(data).decode("ascii"),
-                        "encoding": "base64",
-                    },
-                ),
-                "GitHub hat den Blob nicht im erwarteten Format geliefert. "
-                "Bitte den Vorgang erneut starten.",
-            )
-            tree_entries.append(
-                {
-                    "path": change.path,
-                    "mode": "100644",
-                    "type": "blob",
-                    "sha": str(blob.get("sha", "")),
-                }
-            )
+            entry: dict[str, Any] = {
+                "path": change.path,
+                "mode": "100644",
+                "type": "blob",
+                "sha": "",
+            }
+            tree_entries.append(entry)
+            uploads.append((entry, change, data))
+
+        upload_bytes = sum(len(data) for _, _, data in uploads)
+        removals = sum(1 for change in changes if change.status == STATUS_REMOVED)
+        _LOGGER.info(
+            "Commit auf %s begonnen: %s Blob-Uploads (%s Bytes), %s Entfernungen",
+            target_branch,
+            len(uploads),
+            upload_bytes,
+            removals,
+        )
+        await self._async_upload_blobs(uploads)
+        uploads_finished = time.monotonic()
         tree = _as_mapping(
             await self._async_json(
                 "POST",
@@ -880,6 +972,7 @@ class GitHubClient:
             "GitHub hat den Baum nicht im erwarteten Format geliefert. "
             "Bitte den Vorgang erneut starten.",
         )
+        tree_finished = time.monotonic()
         new_tree_sha = str(tree.get("sha", ""))
         commit = _as_mapping(
             await self._async_json(
@@ -890,17 +983,29 @@ class GitHubClient:
             "GitHub hat den Commit nicht im erwarteten Format geliefert. "
             "Bitte den Vorgang erneut starten.",
         )
+        commit_finished = time.monotonic()
         commit_sha = str(commit.get("sha", ""))
-        branch = quote(branch or self._settings.default_branch, safe="")
+        quoted_branch = quote(target_branch, safe="")
         # Der Ref-Update ist der einzige Schritt, der nicht wiederholt werden darf:
         # ein Retry nach einem verlorenen 2xx könnte den Branch erneut verschieben
         # und den soeben erzeugten Commit verwaisen lassen. Retries für Blob, Baum
         # und Commit sind unkritisch (schlimmstenfalls verwaiste Objekte).
         await self._async_json(
             "PATCH",
-            self._url(f"git/refs/heads/{branch}"),
+            self._url(f"git/refs/heads/{quoted_branch}"),
             payload={"sha": commit_sha, "force": False},
             retry=False,
+        )
+        _LOGGER.info(
+            "Commit auf %s abgeschlossen (%s): Uploads %.1f s, Baum %.1f s, "
+            "Commit %.1f s, Ref %.1f s, gesamt %.1f s",
+            target_branch,
+            commit_sha[:7],
+            uploads_finished - started,
+            tree_finished - uploads_finished,
+            commit_finished - tree_finished,
+            time.monotonic() - commit_finished,
+            time.monotonic() - started,
         )
         return commit_sha
 
@@ -944,7 +1049,68 @@ class PublishService:
         allow_empty: bool = False,
         confirm_removals: bool = False,
     ) -> dict[str, Any]:
+        """Veröffentlicht mit serverseitigem Gesamt-Timeout (Issue #289).
+
+        Nach :data:`PUBLISH_TIMEOUT` Sekunden wird abgebrochen. Da zu diesem
+        Zeitpunkt bereits ein Commit erfolgt sein kann, meldet der Fehler das
+        ehrlich und verweist auf HA-Log und GitHub-Branch vor einem erneuten
+        Versuch. Das ``finally`` mit :meth:`async_close` läuft dabei weiterhin
+        zuverlässig im Inneren.
+        """
+
+        try:
+            async with asyncio.timeout(PUBLISH_TIMEOUT):
+                return await self._async_publish(
+                    target,
+                    dry_run=dry_run,
+                    message=message,
+                    user_id=user_id,
+                    allow_empty=allow_empty,
+                    confirm_removals=confirm_removals,
+                )
+        except TimeoutError:
+            branch = self._safe_branch(target)
+            minutes = round(PUBLISH_TIMEOUT / 60)
+            _LOGGER.error(
+                "Veröffentlichung nach %s nach %s Minuten abgebrochen (Timeout, dry_run=%s)",
+                branch,
+                minutes,
+                dry_run,
+            )
+            if dry_run:
+                message = (
+                    f"Der Vergleich wurde nach {minutes} Minuten abgebrochen (Timeout). "
+                    "Es wurden keine Daten geschrieben. Bitte später erneut versuchen."
+                )
+            else:
+                message = (
+                    f"Der Vorgang wurde nach {minutes} Minuten abgebrochen (Timeout). "
+                    "Ein Commit kann bereits erfolgt sein – das ist nicht sicher "
+                    "ausgeschlossen. Bitte vor einem erneuten Versuch das "
+                    f"Home-Assistant-Log und den Branch „{branch}“ auf GitHub prüfen."
+                )
+            raise _error("publish_timeout", message) from None
+
+    def _safe_branch(self, target: str) -> str:
+        """Branch für Meldungen, auch wenn das Target ungültig ist."""
+
+        try:
+            return self._settings.target_for(target).branch
+        except (SyncError, ValueError):
+            return target or "(unbekannt)"
+
+    async def _async_publish(
+        self,
+        target: str,
+        *,
+        dry_run: bool = False,
+        message: str = "",
+        user_id: str = "",
+        allow_empty: bool = False,
+        confirm_removals: bool = False,
+    ) -> dict[str, Any]:
         settings = self._settings
+        started = time.monotonic()
         if not settings.is_configured:
             raise _error(
                 "publish_not_configured",
@@ -954,6 +1120,13 @@ class PublishService:
         target_config = settings.target_for(target)
         settings.require_token()
         commit_message = normalise_message(message) or DEFAULT_COMMIT_MESSAGE
+        _LOGGER.info(
+            "Veröffentlichung gestartet: Ziel %s (Branch %s, dry_run=%s, Benutzer %s)",
+            target,
+            target_config.branch,
+            dry_run,
+            user_id or "-",
+        )
 
         bundle = await self._facade.async_build_export(
             catalog_path=CATALOG_PATH, images_path=IMAGES_PATH
@@ -977,16 +1150,38 @@ class PublishService:
                 user_id or "-",
             )
         artifacts = build_artifacts(bundle, products)
+        export_finished = time.monotonic()
+        _LOGGER.info(
+            "Export bereit: %s Produkte, %s Bilder, %s Bytes gesamt (%.1f s)",
+            len(products),
+            len(artifacts) - 1,
+            sum(len(data) for data in artifacts.values()),
+            export_finished - started,
+        )
 
         client = self._client(settings)
         try:
             report_branch = target_config.branch
             commit_branch = target_config.branch
+            tree_started = time.monotonic()
             report_tree = await client.async_read_tree(report_branch)
+            tree_finished = time.monotonic()
             _require_complete_tree(report_tree)
             changes = diff_artifacts(artifacts, report_tree.blobs)
+            diff_finished = time.monotonic()
             counts = _status_counts(changes)
             has_changes = _has_changes(counts)
+            _LOGGER.info(
+                "Vergleich mit %s: %s neu, %s geändert, %s entfernt, %s unverändert "
+                "(Baum %.1f s, Diff %.1f s)",
+                report_branch,
+                counts[STATUS_ADDED],
+                counts[STATUS_CHANGED],
+                counts[STATUS_REMOVED],
+                counts[STATUS_UNCHANGED],
+                tree_finished - tree_started,
+                diff_finished - tree_finished,
+            )
 
             removed_images = sum(
                 1
@@ -1044,6 +1239,7 @@ class PublishService:
 
             commit_sha: str | None = None
             if has_changes:
+                commit_started = time.monotonic()
                 commit_sha = await client.async_commit(
                     artifacts,
                     changes,
@@ -1053,10 +1249,11 @@ class PublishService:
                     branch=commit_branch,
                 )
                 _LOGGER.info(
-                    "Katalog nach %s veröffentlicht (%s Dateien, Commit %s, Benutzer %s)",
+                    "Katalog nach %s veröffentlicht (%s Dateien, Commit %s, %.1f s, Benutzer %s)",
                     commit_branch,
                     len(changes),
                     commit_sha[:7],
+                    time.monotonic() - commit_started,
                     user_id or "-",
                 )
 
@@ -1191,11 +1388,14 @@ class PublishService:
 
 
 __all__ = [
+    "BLOB_TO_THREAD_MIN_BYTES",
+    "BLOB_UPLOAD_CONCURRENCY",
     "DEFAULT_COMMIT_MESSAGE",
     "EMPTY_CATALOG_MESSAGE",
     "FILE_STATUSES",
     "GitHubClient",
     "GitHubClientProtocol",
+    "PUBLISH_TIMEOUT",
     "PublishService",
     "REMOVAL_GUARD_MAX_FILES",
     "REMOVAL_GUARD_MIN_FILES",

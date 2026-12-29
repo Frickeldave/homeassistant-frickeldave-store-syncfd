@@ -28,6 +28,18 @@ Alle nennenswerten Änderungen dieser Integration. Das Format orientiert sich an
 
 ### Fixed
 
+- **Veröffentlichung großer Kataloge bricht nicht mehr am Timeout ab (#289).**
+  Die Blob-Uploads eines Commits laufen jetzt mit höchstens vier parallelen
+  Requests; die Reihenfolge der Tree-Einträge bleibt exakt die changes-Reihenfolge,
+  und bei einem Fehler werden alle Upload-Tasks abgebrochen und abgewartet, sodass
+  nichts im Hintergrund weiterläuft. Die Base64-Erzeugung großer Bildpayloads
+  (ab 256 KiB) läuft über `asyncio.to_thread` außerhalb der Event-Loop. Ein
+  serverseitiger Gesamt-Timeout von 540 Sekunden bricht die Veröffentlichung mit
+  `publish_timeout` (HTTP 504) ab: der Dry-Run meldet ehrlich, dass keine Daten
+  geschrieben wurden, der echte Publish warnt, dass ein Commit bereits erfolgt
+  sein kann, und verweist vor einem erneuten Versuch auf HA-Log und GitHub-Branch.
+  Neue Stufen-Logs (Export-Umfang, Vergleich, Commit-Beginn mit Upload-Anzahl und
+  Bytes, Dauern je Stufe, Debug pro Blob) enthalten keine Token.
 - **Prod-Dispatch ruft jetzt den richtigen GitHub-Endpoint auf (#289).**
   `GitHubClient.async_dispatch_workflow` postete auf
   `actions/workflows/<workflow>/run` — diesen Pfad kennt die GitHub-API nicht, sie

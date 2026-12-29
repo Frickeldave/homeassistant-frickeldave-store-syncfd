@@ -101,7 +101,7 @@ def test_manifest_matches_constants() -> None:
 
     assert manifest["domain"] == DOMAIN
     assert manifest["name"] == NAME
-    assert manifest["version"] == VERSION == "0.2.0"
+    assert manifest["version"] == VERSION == "0.2.1"
     assert project["version"] == VERSION
     assert hacs["name"] == NAME
 
