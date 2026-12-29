@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -30,13 +31,16 @@ from custom_components.frickeldave_store_syncfd.const import (
 from custom_components.frickeldave_store_syncfd.errors import SyncError
 from custom_components.frickeldave_store_syncfd.publish import (
     BLOB_UPLOAD_CONCURRENCY,
+    BLOB_UPLOAD_MIN_START_INTERVAL,
     PUBLISH_TIMEOUT,
+    RATE_LIMIT_FALLBACK_DELAY,
     RETRY_ATTEMPTS,
     RETRY_STATUSES,
     FileChange,
     GitHubClient,
     PublishService,
     RemoteTree,
+    _RateLimitGate,
     blob_sha,
     build_artifacts,
     diff_artifacts,
@@ -46,6 +50,19 @@ from custom_components.frickeldave_store_syncfd.publish import (
 from custom_components.frickeldave_store_syncfd.settings import SyncSettings
 
 TOKEN = "ghp-test-geheim"
+
+
+@pytest.fixture(autouse=True)
+def _no_upload_start_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blob-Startintervall in Tests auf 0 setzen – keine echten Wartezeiten.
+
+    Die Drosselung selbst prüfen eigene Tests mit kleinen Intervallen.
+    """
+
+    monkeypatch.setattr(
+        "custom_components.frickeldave_store_syncfd.publish.BLOB_UPLOAD_MIN_START_INTERVAL",
+        0.0,
+    )
 
 
 # --------------------------------------------------------------------------- Hilfen
@@ -766,11 +783,17 @@ class FakeHTTPResponse:
     """aiohttp-Antwort mit echtem Body; ``content_length=None`` = chunked."""
 
     def __init__(
-        self, status: int, payload: Any = None, *, content_length: int | None = None
+        self,
+        status: int,
+        payload: Any = None,
+        *,
+        content_length: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.status = status
         self._payload = payload
         self.content_length = content_length
+        self.headers = dict(headers or {})
 
     async def read(self) -> bytes:
         if isinstance(self._payload, (bytes, bytearray)):
@@ -1135,6 +1158,206 @@ async def test_5xx_without_message_reports_status_only() -> None:
     assert "(HTTP 504)" in err.value.message
 
 
+# --------------------------------------------------------------------------- Rate-Limits
+
+
+_SECONDARY_LIMIT_BODY = {
+    "message": "You have exceeded a secondary rate limit. "
+    "Please wait a few minutes before you try again."
+}
+
+
+async def test_secondary_rate_limit_403_is_rate_limited_not_unauthorized() -> None:
+    client, _ = _client(
+        [
+            FakeHTTPResponse(403, _SECONDARY_LIMIT_BODY, headers={"Retry-After": "0"})
+            for _ in range(RETRY_ATTEMPTS)
+        ]
+    )
+
+    with pytest.raises(SyncError) as err:
+        await client.async_read_tree()
+
+    assert err.value.code == "github_rate_limited"
+    assert err.value.status == 429
+    message = err.value.message
+    assert "Rate-Limit" in message
+    assert "kein Problem mit dem Token" in message, "Meldung darf nicht nach Rechten klingen"
+    assert "HA-Log" in message and "GitHub-Branch" in message
+    assert TOKEN not in message
+
+
+async def test_primary_rate_limit_is_detected_via_remaining_header() -> None:
+    client, _ = _client(
+        [
+            FakeHTTPResponse(
+                403,
+                {"message": "Forbidden"},
+                headers={"X-RateLimit-Remaining": "0", "Retry-After": "0"},
+            )
+            for _ in range(RETRY_ATTEMPTS)
+        ]
+    )
+
+    with pytest.raises(SyncError) as err:
+        await client.async_read_tree()
+
+    assert err.value.code == "github_rate_limited"
+    assert err.value.status == 429
+
+
+async def test_http_429_is_rate_limited() -> None:
+    client, _ = _client(
+        [
+            FakeHTTPResponse(429, {"message": "Too many requests"}, headers={"Retry-After": "0"})
+            for _ in range(RETRY_ATTEMPTS)
+        ]
+    )
+
+    with pytest.raises(SyncError) as err:
+        await client.async_read_tree()
+
+    assert err.value.code == "github_rate_limited"
+    assert err.value.status == 429
+
+
+async def test_real_403_without_rate_limit_hint_stays_unauthorized() -> None:
+    client, session = _client(
+        [FakeHTTPResponse(403, {"message": "Resource not accessible by personal access token"})]
+    )
+
+    with pytest.raises(SyncError) as err:
+        await client.async_read_tree()
+
+    assert err.value.code == "github_unauthorized"
+    assert err.value.status == 502
+    assert len(session.calls) == 1, "echte 403 werden nicht wiederholt"
+
+
+async def test_bytes_path_detects_secondary_rate_limit() -> None:
+    """JSON- und Byte-Pfad behandeln Rate-Limits einheitlich."""
+
+    client, _ = _client(
+        [
+            FakeHTTPResponse(403, _SECONDARY_LIMIT_BODY, headers={"Retry-After": "0"})
+            for _ in range(RETRY_ATTEMPTS)
+        ]
+    )
+
+    with pytest.raises(SyncError) as err:
+        await client.async_read_file(CATALOG_PATH)
+
+    assert err.value.code == "github_rate_limited"
+    assert err.value.status == 429
+
+
+class _FakeClock:
+    """Steuerbare Uhr für Gate-Tests: Sleep lässt die Zeit kontrolliert vergehen.
+
+    Erst wird yielded (andere Tasks laufen bei stehender Uhr), dann vergeht
+    die Zeit – so bleibt prüfbar, was während einer Sperre passiert.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        await asyncio.sleep(0)
+        self.now += delay
+
+
+def _with_fake_gate(client: GitHubClient, clock: _FakeClock) -> _RateLimitGate:
+    """Ersetzt die Gate des Clients durch eine Fake-Clock-Gate."""
+
+    gate = _RateLimitGate(monotonic=clock.monotonic, sleep=clock.sleep)
+    client._rate_limit_gate = gate
+    return gate
+
+
+async def test_retry_after_is_passed_unclamped_to_the_gate() -> None:
+    """Retry-After 180 muss vollständig am Gate ankommen – keine Kappung."""
+
+    clock = _FakeClock()
+    client, _ = _client(
+        [
+            FakeHTTPResponse(403, _SECONDARY_LIMIT_BODY, headers={"Retry-After": "180"}),
+            *_read_tree_responses(),
+        ]
+    )
+    _with_fake_gate(client, clock)
+
+    tree = await client.async_read_tree()
+
+    assert tree.head_sha == "head-1"
+    assert clock.sleeps == [180.0], "Server-Wartezeit darf nicht gekappt werden"
+
+
+async def test_rate_limit_fallback_delay_without_server_hint() -> None:
+    clock = _FakeClock()
+    client, _ = _client(
+        [
+            FakeHTTPResponse(403, _SECONDARY_LIMIT_BODY),
+            *_read_tree_responses(),
+        ]
+    )
+    _with_fake_gate(client, clock)
+
+    tree = await client.async_read_tree()
+
+    assert tree.head_sha == "head-1"
+    assert clock.sleeps == [RATE_LIMIT_FALLBACK_DELAY]
+
+
+async def test_rate_limit_reset_header_bounds_the_wait() -> None:
+    clock = _FakeClock()
+    client, _ = _client(
+        [
+            FakeHTTPResponse(
+                403,
+                _SECONDARY_LIMIT_BODY,
+                headers={
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(time.time()) + 30),
+                },
+            ),
+            *_read_tree_responses(),
+        ]
+    )
+    _with_fake_gate(client, clock)
+
+    tree = await client.async_read_tree()
+
+    assert tree.head_sha == "head-1"
+    assert len(clock.sleeps) == 1
+    assert 0 < clock.sleeps[0] <= 60, f"Reset-Wartezeit unplausibel: {clock.sleeps}"
+
+
+async def test_gate_rechecks_an_extended_block() -> None:
+    """Verlängert sich die Sperre während des Wartens, wacht das Gate nicht zu früh auf."""
+
+    clock = _FakeClock()
+    holder: dict[str, _RateLimitGate] = {}
+
+    async def extending_sleep(delay: float) -> None:
+        await clock.sleep(delay)
+        if len(clock.sleeps) == 1:
+            # Während des ersten Wartens wird die Sperre verlängert.
+            holder["gate"].block(100.0)
+
+    gate = _RateLimitGate(monotonic=clock.monotonic, sleep=extending_sleep)
+    holder["gate"] = gate
+    gate.block(50.0)
+
+    await gate.wait()
+
+    assert clock.sleeps == [50.0, 100.0], "Nach Verlängerung muss erneut gewartet werden"
+
+
 # --------------------------------------------------------- Parallelität (Issue #289)
 
 
@@ -1145,6 +1368,7 @@ class _UploadTracker:
         self.active = 0
         self.max_active = 0
         self.started: list[str] = []
+        self.start_times: list[float] = []
         self.completed: list[str] = []
         self.cancelled: list[str] = []
 
@@ -1163,6 +1387,7 @@ class _DelayedBlobResponse(FakeHTTPResponse):
         tracker.active += 1
         tracker.max_active = max(tracker.max_active, tracker.active)
         tracker.started.append(self._label)
+        tracker.start_times.append(time.monotonic())
         try:
             await asyncio.sleep(self._delay)
         except BaseException:
@@ -1237,7 +1462,7 @@ def _blob_test_client(
     return client, session
 
 
-async def test_blob_uploads_run_in_parallel_with_at_most_four_concurrent() -> None:
+async def test_blob_uploads_run_in_parallel_with_at_most_two_concurrent() -> None:
     artifacts = _blob_artifacts(10)
     tracker = _UploadTracker()
     client, session = _blob_test_client(artifacts, tracker=tracker)
@@ -1249,9 +1474,92 @@ async def test_blob_uploads_run_in_parallel_with_at_most_four_concurrent() -> No
 
     assert commit == "commit-new"
     assert sorted(tracker.completed) == sorted(artifacts)
+    assert BLOB_UPLOAD_CONCURRENCY == 2, "konservative Drosselung ist fest verdrahtet"
     assert 1 < tracker.max_active <= BLOB_UPLOAD_CONCURRENCY
     blobs = [call for call in session.calls if call["url"].endswith("/git/blobs")]
     assert len(blobs) == 10
+
+
+async def test_blob_upload_starts_are_spaced_by_the_min_start_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Das globale Startintervall drosselt die Upload-Starts (kleine Zeit)."""
+
+    assert BLOB_UPLOAD_MIN_START_INTERVAL == 0.75, "konservativer Default ist fest verdrahtet"
+    interval = 0.2
+    monkeypatch.setattr(
+        "custom_components.frickeldave_store_syncfd.publish.BLOB_UPLOAD_MIN_START_INTERVAL",
+        interval,
+    )
+    artifacts = _blob_artifacts(4)
+    tracker = _UploadTracker()
+    client, _session = _blob_test_client(
+        artifacts, delays={path: 0.0 for path in artifacts}, tracker=tracker
+    )
+    changes = [FileChange(path, "added", "image") for path in artifacts]
+
+    await client.async_commit(artifacts, changes, head_sha="head", tree_sha="base", message="test")
+
+    assert len(tracker.start_times) == 4
+    gaps = [
+        later - earlier
+        for earlier, later in zip(tracker.start_times, tracker.start_times[1:], strict=False)
+    ]
+    # Timer-Auflösung unter Windows kann einige Millisekunden kosten.
+    assert all(gap >= interval - 0.05 for gap in gaps), f"Startabstände: {gaps}"
+    assert tracker.max_active <= BLOB_UPLOAD_CONCURRENCY
+
+
+async def test_rate_limit_gate_holds_other_uploads_until_unblocked() -> None:
+    """Während einer Rate-Limit-Sperre startet kein anderer Blob-Request.
+
+    Ein Upload trifft auf ein sekundäres Limit (Retry-After 10); die anderen
+    parallelen Uploads dürfen während der Sperre keine neuen Requests starten,
+    danach geht die Arbeit weiter. Uhr und Gate-Sleep sind gemockt.
+    """
+
+    clock = _FakeClock()
+    starts: list[tuple[str, float]] = []
+    attempts: dict[str, int] = {}
+    artifacts = _blob_artifacts(4)
+    paths = list(artifacts)
+    limited = paths[0]
+    by_content = {base64.b64encode(data).decode("ascii"): path for path, data in artifacts.items()}
+
+    def handler(method: str, url: str, kwargs: dict[str, Any]) -> FakeHTTPResponse:
+        if url.endswith("/git/blobs"):
+            path = by_content[kwargs["json"]["content"]]
+            starts.append((path, clock.now))
+            attempts[path] = attempts.get(path, 0) + 1
+            if path == limited and attempts[path] == 1:
+                return FakeHTTPResponse(403, _SECONDARY_LIMIT_BODY, headers={"Retry-After": "10"})
+            return FakeHTTPResponse(201, {"sha": f"sha-{path}"})
+        if url.endswith("/git/trees"):
+            return FakeHTTPResponse(201, {"sha": "tree-new"})
+        if url.endswith("/git/commits"):
+            return FakeHTTPResponse(201, {"sha": "commit-new"})
+        return FakeHTTPResponse(200, {"ref": "refs/heads/dev"})
+
+    client = GitHubClient(
+        _settings(),
+        session=_RoutingSession(handler),  # type: ignore[arg-type]
+        retry_delays=(0.0, 0.0),
+    )
+    _with_fake_gate(client, clock)
+    changes = [FileChange(path, "added", "image") for path in paths]
+
+    commit = await client.async_commit(
+        artifacts, changes, head_sha="head", tree_sha="base", message="test"
+    )
+
+    assert commit == "commit-new"
+    assert attempts[limited] == 2, "der limitierte Upload wird nach der Sperre wiederholt"
+    assert clock.sleeps, "das Gate muss die Sperrzeit tatsächlich abwarten"
+    # Kein Request-Start strikt innerhalb der Sperrzeit (0, 10): Starts liegen
+    # vor der Sperre (Zeit 0) oder nach ihrem Ablauf (Zeit >= 10).
+    assert all(t == 0.0 or t >= 10.0 for _, t in starts), starts
+    assert any(t >= 10.0 for _, t in starts), "nach der Sperre muss die Arbeit weitergehen"
+    assert {path for path, _ in starts} == set(paths)
 
 
 async def test_tree_order_matches_changes_despite_different_response_times() -> None:
@@ -1549,4 +1857,4 @@ def test_settings_use_the_frickeldave_defaults() -> None:
     assert [target.branch for target in settings.target_list()] == ["main"]
     assert settings.target_for("main").label == "Produktion"
     assert settings.catalog_url == "https://frickeldave.de/data/handmade.json"
-    assert VERSION == "0.2.1"
+    assert VERSION == "0.2.2"

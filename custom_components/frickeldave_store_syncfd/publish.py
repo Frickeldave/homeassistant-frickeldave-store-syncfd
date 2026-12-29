@@ -20,12 +20,22 @@ Vorübergehende GitHub-Fehler (Timeouts, ``aiohttp.ClientError`` sowie HTTP
 ist allein das abschließende ``PATCH git/refs/heads/<branch>``: ein Retry könnte
 den Branch nach einem verlorenen Erfolg erneut verschieben.
 
+Rate-Limits werden von echten Auth-Fehlern unterschieden: HTTP 429 sowie HTTP 403
+mit Rate-Limit-Hinweis (Text oder ``X-RateLimit-Remaining: 0``) melden
+``github_rate_limited`` (HTTP 429) statt ``github_unauthorized``. Ein gemeinsames
+Gate pro Client sperrt dann alle Request-Versuche (JSON und Bytes, auch die
+anderen Blob-Uploads), bis die Server-Wartezeit (``Retry-After``/
+``X-RateLimit-Reset``, vollständig und ohne Kappung, sonst konservativer
+Fallback) abgelaufen ist; begrenzt wird insgesamt durch :data:`RETRY_ATTEMPTS`
+und das Gesamt-Timeout, ohne Endlosschleife.
+
 Die Blob-Uploads eines Commits laufen mit höchstens
-:data:`BLOB_UPLOAD_CONCURRENCY` parallelen Requests; die Reihenfolge der
-Tree-Einträge bleibt dabei exakt die changes-Reihenfolge. Ein serverseitiger
-Gesamt-Timeout von :data:`PUBLISH_TIMEOUT` Sekunden bricht die Veröffentlichung
-mit dem Fehlercode ``publish_timeout`` ab – zu diesem Zeitpunkt kann ein Commit
-bereits erfolgt sein, die Meldung sagt das ehrlich.
+:data:`BLOB_UPLOAD_CONCURRENCY` parallelen Requests und einem globalen
+Mindest-Startintervall von :data:`BLOB_UPLOAD_MIN_START_INTERVAL` Sekunden; die
+Reihenfolge der Tree-Einträge bleibt dabei exakt die changes-Reihenfolge. Ein
+serverseitiger Gesamt-Timeout von :data:`PUBLISH_TIMEOUT` Sekunden bricht die
+Veröffentlichung mit dem Fehlercode ``publish_timeout`` ab – zu diesem Zeitpunkt
+kann ein Commit bereits erfolgt sein, die Meldung sagt das ehrlich.
 """
 
 from __future__ import annotations
@@ -63,15 +73,32 @@ RETRY_BACKOFF: Final[tuple[float, ...]] = (0.5, 1.5)
 RETRY_STATUSES: Final[tuple[int, ...]] = (500, 502, 503, 504)
 
 #: Maximale Zahl gleichzeitig laufender Blob-Uploads während eines Commits.
-#: Vier parallele Requests reduzieren die sequenzielle Upload-Zeit, ohne
-#: GitHub mit unbegrenzter Parallelität zu überlasten.
-BLOB_UPLOAD_CONCURRENCY: Final = 4
+#: Konservativ gewählt, um sekundäre GitHub-Rate-Limits nicht auszulösen.
+BLOB_UPLOAD_CONCURRENCY: Final = 2
+#: Globales Mindestintervall zwischen den Starts zweier Blob-Uploads
+#: (Sekunden), über alle Uploads eines Commits hinweg. Drosselt den
+#: Anfrage-Druck zusätzlich zur Parallelitätsgrenze. In Tests auf 0 setzbar.
+BLOB_UPLOAD_MIN_START_INTERVAL: Final = 0.75
 #: Ab dieser Payload-Größe wird die CPU-lastige Base64-Erzeugung über
 #: :func:`asyncio.to_thread` aus der Event-Loop verlagert.
 BLOB_TO_THREAD_MIN_BYTES: Final = 256 * 1024
 #: Serverseitiger Gesamt-Timeout für :meth:`PublishService.async_publish`
 #: (9 Minuten; das Panel wartet mit 600000 ms etwas länger).
 PUBLISH_TIMEOUT: Final = 540
+
+#: Konservative Wartezeit für Rate-Limit-Retries, wenn GitHub keine
+#: Wartezeit nennt (Sekunden). Die Server-Angabe (Retry-After /
+#: X-RateLimit-Reset) wird immer vollständig beachtet; begrenzen tun insgesamt
+#: :data:`RETRY_ATTEMPTS` und das Gesamt-Timeout :data:`PUBLISH_TIMEOUT`.
+RATE_LIMIT_FALLBACK_DELAY: Final = 60.0
+#: Ehrliche Meldung bei ausgeschöpftem Rate-Limit: vorübergehendes Limit,
+#: kein Token-Rechteproblem.
+RATE_LIMIT_MESSAGE: Final = (
+    "GitHub hat vorübergehend das Rate-Limit erreicht (zu viele Anfragen in "
+    "kurzer Zeit) – das ist kein Problem mit dem Token oder seinen Rechten. "
+    "Bitte einige Minuten warten und vor einem erneuten Versuch das HA-Log "
+    "und den GitHub-Branch prüfen."
+)
 
 _T = TypeVar("_T")
 #: Obergrenze für die Dateiliste in der Antwort (Zählungen bleiben vollständig).
@@ -182,9 +209,76 @@ def _ref_not_found_message(repository: str, branch: str) -> str:
 class _TransientGitHubError(Exception):
     """Vorübergehender GitHub-Fehler: ein erneuter Versuch ist erlaubt."""
 
-    def __init__(self, error: SyncError) -> None:
+    def __init__(self, error: SyncError, *, retry_after: float | None = None) -> None:
         super().__init__(error.message)
         self.error = error
+        #: Vom Server vorgegebene Wartezeit bei Rate-Limits; ``None`` bedeutet
+        #: Standard-Backoff aus ``retry_delays``.
+        self.retry_after = retry_after
+
+
+def _is_rate_limit_response(body: Any, headers: Mapping[str, str] | None) -> bool:
+    """Primäres oder sekundäres GitHub-Rate-Limit erkennen (Text und/oder Header).
+
+    Sekundäre Limits melden sich als 403 mit Text wie „You have exceeded a
+    secondary rate limit …“; primäre Limits als 403/429 mit
+    ``X-RateLimit-Remaining: 0``. Echte Rechte-Fehler (403 ohne solche
+    Hinweise) bleiben ``github_unauthorized``.
+    """
+
+    if headers:
+        remaining = headers.get("X-RateLimit-Remaining")
+        if remaining is not None and remaining.strip() == "0":
+            return True
+    if isinstance(body, dict):
+        return "rate limit" in str(body.get("message", "")).lower()
+    return False
+
+
+class _RateLimitGate:
+    """Gemeinsame Rate-Limit-Sperre für alle Requests eines GitHubClient.
+
+    Antwortet irgendein Request mit einem Rate-Limit, setzt :meth:`block` die
+    Sperrzeit global; vor jedem Request-Versuch warten alle Tasks in
+    :meth:`wait` darauf – auch die anderen parallelen Blob-Uploads. Die
+    Warteschleife prüft die Sperrzeit nach jedem Aufwachen erneut, damit eine
+    zwischenzeitlich verlängerte Sperre nicht durch zu frühes Aufwachen
+    umgangen wird. Begrenzt wird insgesamt durch :data:`RETRY_ATTEMPTS` und
+    das Gesamt-Timeout; die Server-Wartezeit selbst wird nie gekappt.
+    """
+
+    def __init__(
+        self,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        # Uhr und Sleep sind injizierbar, damit Tests ohne echte Wartezeiten
+        # prüfen können, welche Sperrzeit tatsächlich angesteuert wird.
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._blocked_until = 0.0
+
+    async def wait(self) -> None:
+        """Blockiert, bis die gemeinsame Sperrzeit abgelaufen ist."""
+
+        while True:
+            delay = self._blocked_until - self._monotonic()
+            if delay <= 0:
+                return
+            await self._sleep(delay)
+
+    def block(self, delay: float) -> None:
+        """Setzt oder verlängert die globale Sperrzeit um ``delay`` Sekunden.
+
+        Bewusst synchron und ohne Await: Der Aufruf ist damit atomar
+        gegenüber anderen Tasks; eine bereits weiter entfernte Sperrzeit
+        wird nie verkürzt.
+        """
+
+        until = self._monotonic() + max(delay, 0.0)
+        if until > self._blocked_until:
+            self._blocked_until = until
 
 
 def normalise_message(value: Any) -> str:
@@ -609,6 +703,8 @@ class GitHubClient:
         self._api_url = api_url.rstrip("/")
         # Tests setzen hier Nullverzögerungen: nie im Test schlafen.
         self._retry_delays = tuple(retry_delays)
+        # Gemeinsame Rate-Limit-Sperre für alle Requests dieses Clients.
+        self._rate_limit_gate = _RateLimitGate()
 
     # ------------------------------------------------------------------ HTTP
     def _url(self, path: str) -> str:
@@ -656,14 +752,35 @@ class GitHubClient:
         last: _TransientGitHubError | None = None
         for attempt in range(1, attempts + 1):
             try:
+                # Vor jedem Request-Versuch (JSON und Bytes) auf die gemeinsame
+                # Rate-Limit-Sperre warten – das gilt für alle Tasks des Clients.
+                await self._rate_limit_gate.wait()
                 return await operation()
             except _TransientGitHubError as failure:
                 last = failure
+                if failure.retry_after is not None:
+                    # Rate-Limit: Sperrzeit global setzen; das Warten auf das
+                    # Ende der Sperre übernimmt das Gate vor dem nächsten
+                    # Versuch (kein doppeltes Sleep im Retry-Loop). Die
+                    # Server-Wartezeit wird vollständig beachtet und nie
+                    # gekappt; RETRY_ATTEMPTS und das Gesamt-Timeout
+                    # begrenzen insgesamt.
+                    self._rate_limit_gate.block(failure.retry_after)
+                    _LOGGER.warning(
+                        "GitHub %s %s → Rate-Limit erreicht, Request-Versuche "
+                        "gesperrt für %.1f s (Versuch %s/%s)",
+                        method,
+                        path,
+                        failure.retry_after,
+                        attempt,
+                        attempts,
+                    )
+                    if attempt >= attempts:
+                        break
+                    continue
                 if attempt >= attempts:
                     break
-                delay = 0.0
-                if self._retry_delays:
-                    delay = self._retry_delays[min(attempt - 1, len(self._retry_delays) - 1)]
+                delay = self._retry_delay(attempt)
                 _LOGGER.debug(
                     "GitHub %s %s vorübergehend fehlgeschlagen (Versuch %s/%s), "
                     "neuer Versuch in %.1f s",
@@ -676,6 +793,17 @@ class GitHubClient:
                 await asyncio.sleep(delay)
         assert last is not None
         raise last.error from last
+
+    def _retry_delay(self, attempt: int) -> float:
+        """Backoff vor dem nächsten Versuch bei Nicht-Rate-Limit-Fehlern.
+
+        Rate-Limit-Wartezeiten laufen stattdessen über das gemeinsame Gate
+        (:meth:`_RateLimitGate.wait`) und werden nicht hier gesleeped.
+        """
+
+        if self._retry_delays:
+            return self._retry_delays[min(attempt - 1, len(self._retry_delays) - 1)]
+        return 0.0
 
     async def _async_json(
         self,
@@ -715,14 +843,7 @@ class GitHubClient:
                 # nicht als Leer-Kriterium. GitHub antwortet regelmäßig so.
                 raw = await response.read()
                 if response.status >= 400:
-                    try:
-                        self._raise_for_status(
-                            method, path, response.status, _decoded_or_empty(raw)
-                        )
-                    except SyncError as err:
-                        if response.status in RETRY_STATUSES:
-                            raise _TransientGitHubError(err) from err
-                        raise
+                    self._raise_for_response(method, path, response.status, raw, response.headers)
                 if response.status in NO_BODY_STATUSES or not raw:
                     return None
                 try:
@@ -760,15 +881,10 @@ class GitHubClient:
             ) as response:
                 if response.status == 404:
                     return None
+                raw = await response.read()
                 if response.status >= 400:
-                    try:
-                        self._raise_for_status("GET", path, response.status, {})
-                    except SyncError as err:
-                        if response.status in RETRY_STATUSES:
-                            raise _TransientGitHubError(err) from err
-                        raise
-                data: bytes = await response.read()
-                return data
+                    self._raise_for_response("GET", path, response.status, raw, response.headers)
+                return raw
         except (TimeoutError, aiohttp.ClientError) as err:
             self._log_transport_failure("GET", path, err)
             raise _TransientGitHubError(
@@ -778,7 +894,57 @@ class GitHubClient:
                 )
             ) from err
 
-    def _raise_for_status(self, method: str, path: str, status: int, body: Any) -> None:
+    def _raise_for_response(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        raw: bytes,
+        headers: Mapping[str, str] | None,
+    ) -> None:
+        """Einheitliche Fehlerbehandlung für JSON- und Byte-Pfade.
+
+        Rate-Limits werden als vorübergehender Fehler mit Server-Wartezeit
+        weitergereicht; andere vorübergehende Status nutzen den Standard-Retry.
+        """
+
+        try:
+            self._raise_for_status(method, path, status, _decoded_or_empty(raw), headers)
+        except SyncError as err:
+            if err.code == "github_rate_limited":
+                raise _TransientGitHubError(
+                    err, retry_after=self._rate_limit_delay(headers)
+                ) from err
+            if status in RETRY_STATUSES:
+                raise _TransientGitHubError(err) from err
+            raise
+
+    def _rate_limit_delay(self, headers: Mapping[str, str] | None) -> float:
+        """Wartezeit aus ``Retry-After``/``X-RateLimit-Reset``, sonst Fallback."""
+
+        if headers:
+            retry_after = headers.get("Retry-After")
+            if retry_after:
+                try:
+                    return max(float(retry_after), 0.0)
+                except ValueError:
+                    pass
+            reset = headers.get("X-RateLimit-Reset")
+            if reset:
+                try:
+                    return max(float(reset) - time.time(), 0.0)
+                except ValueError:
+                    pass
+        return RATE_LIMIT_FALLBACK_DELAY
+
+    def _raise_for_status(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        body: Any,
+        headers: Mapping[str, str] | None,
+    ) -> None:
         if status < 400:
             return
         message = ""
@@ -786,6 +952,9 @@ class GitHubClient:
             message = _one_line(body.get("message", ""))
         # Nur Methode, Pfad, Status und GitHubs Meldung: nie Token oder Payload.
         _LOGGER.warning("GitHub %s %s → HTTP %s (%s)", method, path, status, message)
+        if status == 429 or (status == 403 and _is_rate_limit_response(body, headers)):
+            # Vor dem Auth-Zweig prüfen: ein Rate-Limit ist kein Rechteproblem.
+            raise _error("github_rate_limited", RATE_LIMIT_MESSAGE)
         if status in (401, 403):
             raise _error(
                 "github_unauthorized",
@@ -865,20 +1034,34 @@ class GitHubClient:
     async def _async_upload_blobs(
         self, uploads: Sequence[tuple[dict[str, Any], FileChange, bytes]]
     ) -> None:
-        """Lädt die Blobs mit begrenzter Parallelität hoch.
+        """Lädt die Blobs mit begrenzter Parallelität und Startintervall hoch.
 
         Jeder Upload trägt seinen SHA in den vorbereiteten Tree-Eintrag ein;
         die Reihenfolge der ``tree_entries`` bleibt dadurch exakt die
-        changes-Reihenfolge, unabhängig von der Antwortreihenfolge. Bei einem
-        Fehler (oder Abbruch) werden alle Upload-Tasks abgebrochen und
-        abgewartet, damit nichts im Hintergrund weiterläuft. Die Retry-Regeln
-        pro Request bleiben über :meth:`_async_json` erhalten.
+        changes-Reihenfolge, unabhängig von der Antwortreihenfolge. Höchstens
+        :data:`BLOB_UPLOAD_CONCURRENCY` Uploads laufen gleichzeitig, ihre Starts
+        sind zusätzlich global um :data:`BLOB_UPLOAD_MIN_START_INTERVAL`
+        auseinandergezogen. Bei einem Fehler (oder Abbruch) werden alle
+        Upload-Tasks abgebrochen und abgewartet, damit nichts im Hintergrund
+        weiterläuft. Die Retry-Regeln pro Request bleiben über
+        :meth:`_async_json` erhalten.
         """
 
         semaphore = asyncio.Semaphore(BLOB_UPLOAD_CONCURRENCY)
+        # Globales Startintervall: Die Starts aller Uploads werden über ein
+        # Lock serialisiert und mindestens BLOB_UPLOAD_MIN_START_INTERVAL
+        # auseinandergezogen, um den Anfrage-Druck auf GitHub zu drosseln.
+        pace_lock = asyncio.Lock()
+        next_start = time.monotonic()
 
         async def _upload(entry: dict[str, Any], change: FileChange, data: bytes) -> None:
+            nonlocal next_start
             async with semaphore:
+                async with pace_lock:
+                    delay = next_start - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    next_start = time.monotonic() + BLOB_UPLOAD_MIN_START_INTERVAL
                 path = change.path
                 started = time.monotonic()
                 _LOGGER.debug("Blob-Upload gestartet: %s (%s Bytes)", path, len(data))
@@ -1390,6 +1573,7 @@ class PublishService:
 __all__ = [
     "BLOB_TO_THREAD_MIN_BYTES",
     "BLOB_UPLOAD_CONCURRENCY",
+    "BLOB_UPLOAD_MIN_START_INTERVAL",
     "DEFAULT_COMMIT_MESSAGE",
     "EMPTY_CATALOG_MESSAGE",
     "FILE_STATUSES",
@@ -1397,6 +1581,7 @@ __all__ = [
     "GitHubClientProtocol",
     "PUBLISH_TIMEOUT",
     "PublishService",
+    "RATE_LIMIT_FALLBACK_DELAY",
     "REMOVAL_GUARD_MAX_FILES",
     "REMOVAL_GUARD_MIN_FILES",
     "REMOVAL_GUARD_SHARE",
